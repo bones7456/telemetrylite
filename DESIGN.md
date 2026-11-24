@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh-CN.md)
 
-> Status: implemented and released (see the Releases page). This document describes the system **as built**; the last section lists what is deliberately not implemented yet.
+> Status: implemented and released (see the Releases page). This document describes the system **as built**; §10 is a design for an upcoming release; the last section lists what is deliberately not implemented yet.
 > Goal: a lightweight event-collection service — one Rust binary plus SQLite — for iOS / Android and similar apps, compatible with both **TelemetryDeck SDKs** and **OTLP/HTTP Logs**.
 
 ## 1. Decisions
@@ -16,6 +16,7 @@ English | [简体中文](DESIGN.zh-CN.md)
 | Privacy | Never store IPs; GeoIP is resolved in memory and only country / region / city are kept |
 | Onboarding | **AI-assisted integration**: the UI generates a per-app prompt (server URL, app id, key filled in) that a coding agent follows to integrate the SDK |
 | UI languages | English (default) and Chinese, switchable in the page; docs and CLI output are bilingual too |
+| Records (planned) | Surveys, ratings and feedback as tables and records, written with the same write key through an **Airtable-compatible** API (§10) |
 
 ## 2. Architecture
 
@@ -75,7 +76,7 @@ CREATE INDEX signal_app_type ON signal(app_id, type, ts);
 - Pragmas: `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`.
 - Retention: every hour, expired rows are deleted in batches of 10,000 per app retention setting.
 - **Schema versioning**: the schema version lives in `PRAGMA user_version` (1 = every release so far; databases from before versioning have 0 and are accepted). To change the schema, bump `SCHEMA_VERSION` in `db.rs` and append a step to `MIGRATIONS`; pending steps run on start, each in a transaction. A database with a *newer* version than the binary knows is refused with a clear error, so an older binary (for example after a rollback) never touches a schema it does not understand.
-- Dashboard queries scan the indexed raw table directly (no pre-aggregation yet — see §10).
+- Dashboard queries scan the indexed raw table directly (no pre-aggregation yet — see §11).
 
 ## 4. Ingest
 
@@ -183,7 +184,161 @@ Main dependencies: `axum`, `tokio`, `rusqlite` (bundled), `prost`, `serde_json`,
 - **CI** (`.github/workflows/ci.yml`): `test` (unit tests) and `regress` (shellcheck, `install.sh --dry-run`, a no-LTO `ci`-profile build and `scripts/regress.py --spawn`, which starts the real binary and checks ingest, statistics, privacy — including that no raw IP reaches the database — keys, the platform filter and the admin API) run in parallel. On every push to `main` and on tags, `build` also cross-compiles the x86_64 and aarch64 musl binaries in parallel with `cargo-zigbuild` (so the release path is always tested and the build cache stays warm) and **runs the regression test on the x86_64 artifact**. Only a `v*` tag runs `publish`, and only when `test`, `regress` and both builds are green: it creates the Release with the binaries, `SHA256SUMS` and `install.sh` (repository name filled in). The tag must equal the version in `Cargo.toml` (the single source of truth for the version) or the build fails. Caches (`rust-cache`) and cancelling superseded runs keep it fast.
 - **From source**: `scripts/deploy.sh user@host [domain]` cross-compiles locally and runs `install.sh` remotely.
 
-## 10. Not implemented yet / deliberately skipped
+## 10. Records: surveys, ratings and feedback (planned)
+
+> Status: **design, not implemented yet.** Everything else in this document describes the released system.
+
+Apps also need to collect structured, low-volume data that people write: in-app feedback, star ratings, survey answers. Today that usually goes to Airtable through its REST API, with a write-only token shipped in the app or on a web page. TelemetryLite adds **tables and records** next to events, reachable with **the same write key**, and its API is **compatible with the create and list operations of Airtable's records API**, so a client that only creates and lists records switches by changing the base URL and the token. Other Airtable operations are not offered (§10.3, §10.7).
+
+### 10.1 Why a separate model
+
+| | signal (events) | record |
+|---|---|---|
+| Volume | up to ~1 M per day | a few to a few thousand per day |
+| Mutable | no | yes (the admin sets status, tags, notes) |
+| Retention | per-app `retention_days` | per table; kept forever by default, bounded by a per-app quota |
+| Shape | wide table + `payload` | per-table field definitions |
+| Text values | cut at 1 KB | `long_text` up to 10 KB |
+| Write acknowledged | when queued | **when committed** (§10.4) |
+
+Records share the app, the keys, the single writer thread, GeoIP and `user_hash` with signals. The last one is the point of keeping both in one service: feedback can be joined with the same user's events ("what did people who gave 1 star run into?").
+
+### 10.2 Data model (schema version 3)
+
+The SQL below is one new step appended to `MIGRATIONS` in `db.rs` (version 2 → 3), with `SCHEMA_VERSION` set to 3. `SCHEMA` (the version-1 base) does not change; a new database runs every step too, so each statement runs exactly once, inside the step's transaction together with the new `user_version`, and an older binary refuses the upgraded database as before (§3).
+
+```sql
+CREATE TABLE record_table (
+  id TEXT PRIMARY KEY,                         -- tbl + 14 random base62 chars
+  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  title TEXT,                                  -- display name in the UI
+  fields TEXT NOT NULL DEFAULT '[]',           -- JSON field definitions (below)
+  mode TEXT NOT NULL DEFAULT 'open',           -- open | strict
+  retention_days INTEGER,                      -- NULL = keep forever
+  record_count INTEGER NOT NULL DEFAULT 0,     -- maintained in the same transaction as every insert / delete,
+  bytes INTEGER NOT NULL DEFAULT 0,            --   so quota checks never scan records
+  created_at INTEGER NOT NULL,
+  UNIQUE(app_id, id)                           -- target of the composite key below
+);
+CREATE TABLE record_table_name (               -- how URLs address a table; one table can have several names
+  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  base_id TEXT NOT NULL,                       -- the {baseId} path segment
+  name TEXT NOT NULL,                          -- the {tableIdOrName} path segment: an Airtable table id or a name
+  table_id TEXT NOT NULL,
+  PRIMARY KEY(app_id, base_id, name),
+  FOREIGN KEY(app_id, table_id) REFERENCES record_table(app_id, id) ON DELETE CASCADE
+);                                             -- a name can only point at a table of its own app
+CREATE TABLE record_request (                  -- Idempotency-Key replay (§10.4), kept 24 hours
+  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  idem_key TEXT NOT NULL, fingerprint TEXT NOT NULL,   -- SHA-256 of the whole request (§10.4)
+  record_ids TEXT NOT NULL,                    -- JSON array of the created ids; the response is rebuilt from them
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(app_id, idem_key)
+);
+CREATE INDEX record_request_created ON record_request(created_at);
+CREATE TABLE record (
+  id TEXT PRIMARY KEY,                         -- rec + 14 random base62 chars (Airtable's format)
+  table_id TEXT NOT NULL REFERENCES record_table(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,   -- unix ms
+  source TEXT NOT NULL,                        -- client | admin
+  user_hash TEXT, session_id TEXT,             -- optional, same hashing as signal (§10.5)
+  is_test INTEGER NOT NULL DEFAULT 0,
+  country TEXT, region TEXT, city TEXT,        -- GeoIP, as for signals; no IP is stored
+  fields TEXT NOT NULL DEFAULT '{}'            -- JSON object keyed by field name
+);
+CREATE INDEX record_table_created ON record(table_id, created_at, id);
+-- per-app settings, persisted like retention_days
+ALTER TABLE app ADD COLUMN record_limit INTEGER NOT NULL DEFAULT 100000;
+ALTER TABLE app ADD COLUMN record_bytes_limit INTEGER NOT NULL DEFAULT 209715200;   -- 200 MB
+ALTER TABLE app ADD COLUMN auto_create_tables INTEGER NOT NULL DEFAULT 1;
+```
+
+Field definition: `{"name", "type", "title"?, "required"?, "admin_only"?, …type options}`. Types:
+
+| type | value | options |
+|---|---|---|
+| `text`, `long_text` | string | `max_len` (default 1 KB / 10 KB) |
+| `number` | number | `min`, `max` |
+| `rating` | integer | `min`, `max` (default 1–5; 0–10 for NPS) |
+| `single_select`, `multi_select` | string / array of strings | `options` |
+| `checkbox` | boolean | |
+| `date` | ISO 8601 string | |
+| `email`, `url` | string, format-checked | |
+
+- **open** (default): a table is created on its first write (under the request's base id and name), a field on the first value seen for it. The type is inferred from that value: string → `text`, number → `number`, boolean → `checkbox`, array of strings → `multi_select`. Later values must fit the type (with `typecast`, `"4"` is accepted for a number). The admin can change a field's type or options, which applies to future writes only.
+- **strict**: definitions are fixed by the admin; unknown fields, wrong types, values out of range and unknown options are rejected with `422`.
+- In both modes a client-writable field marked `required` must be present and not empty (an empty string counts as missing); otherwise the request is rejected with `422`, the whole batch included. `required` and `admin_only` cannot be combined (the admin API refuses it), so a table can never become impossible to write.
+- **Open mode trusts the first writer.** With a public write key, anyone can write first and fix a field's type (a rating sent as a string becomes `text`), or add junk fields up to the limit. Open mode is meant for getting started; once real data has arrived, the admin **locks the table**: one action that keeps the current fields and switches it to strict (the Tables page suggests it as soon as a table has records). Before or after locking, the admin can change a wrongly inferred type and delete junk fields (deleting removes the field's values from all records).
+- `admin_only` fields (status, tags, notes) are added in the UI and can never be written by a client, so a client can never overwrite how a record was handled.
+- Field names are fixed once created (records store values by name); the UI shows `title` when set. Empty strings are treated as empty values and not stored, as Airtable does.
+- Limits against a public key being abused: at most 50 tables per app, 100 fields per table, 50 fields per record. Automatic table creation is an app setting, on by default; once an app's tables exist it can be turned off, so a leaked key cannot use up the table limit.
+- **Quota per app**: 100,000 records and 200 MB of field data by default, changeable in the app's settings. `record_count` / `bytes` change in the same transaction as every change to records: client inserts, admin edits (by the difference between the old and new `fields`), field deletion, merging tables, retention purges. Only client writes are checked against the quota, inside the insert transaction; a write that would exceed it is rejected as a whole with `422 RECORD_LIMIT_REACHED`. Admin edits are never refused, but they count. Records are kept forever by default, so the quota, not retention, is what bounds disk use.
+- Schema changes are read-modify-write of `record_table.fields`; the writer and the admin API both do them inside `BEGIN IMMEDIATE`, so an automatic field addition and an admin edit can never overwrite each other.
+- Deleting an app deletes its tables, names, records and idempotency entries (`ON DELETE CASCADE`). The hourly retention job also purges records of tables with `retention_days` (updating `record_count` / `bytes`) and `record_request` rows older than 24 hours.
+
+### 10.3 Airtable-compatible API (`/v0`)
+
+```
+POST    /v0/{baseId}/{tableIdOrName}   create records     write key
+GET     /v0/{baseId}/{tableIdOrName}   list records       read key
+OPTIONS /v0/*                          CORS preflight     no key
+```
+
+- **Auth**: `Authorization: Bearer <key>`. The key decides the app; `baseId` only names a namespace inside that app and grants nothing. A read key cannot `POST`, a write key cannot `GET` (`403`). A write key that has been shipped in an app or on a web page is public, so **it can never read, list, change or delete records**.
+- **Table**: `(baseId, tableIdOrName)` is looked up exactly in `record_table_name`, so the same table name in two bases stays two tables, as in Airtable. Both `tblXXXXXXXXXXXXXX` (an Airtable table id kept by a migrated client) and `Ratings` work. An unknown pair in a `POST` creates a new table when automatic creation is on. A `GET` never writes anything: an unknown table is `404 NOT_FOUND`. Airtable lets one table be addressed by id and by name; here each spelling first creates its own table, so when clients use both, the admin adds the second spelling as another name of the same table (the UI offers it, and merges two tables created by mistake).
+- **Create, both of Airtable's forms**:
+  - single: `{"fields": {...}, "typecast"?: bool}` → `200 {"id": "rec…", "createdTime": "2026-11-24T08:00:00.000Z", "fields": {...}}`
+  - batch: `{"records": [{"fields": {...}}, ...], "typecast"?: bool}` → `200 {"records": [...]}`. Airtable allows 10 per request; TelemetryLite accepts up to 100.
+  - A batch is all or nothing: one invalid record rejects the whole request, as in Airtable.
+- **List**: `pageSize` (≤ 100, default 100), `offset` (opaque cursor from the previous page), `fields[]`, `sort[0][field]` / `sort[0][direction]`; default order is creation time ascending (Airtable's default for an API list without a view). Every order ends with the record `id` as a tie-break (records of one batch share a millisecond), and `offset` is short whatever the sort field: it names only the last record's `id` plus a hash of the sort parameters, and the server reads that record's sort value back. Paging therefore never repeats or skips a record, and no field value ever lands in a URL or a proxy log. If that record has been deleted or the sort parameters changed, the list answers `422 LIST_RECORDS_ITERATOR_NOT_AVAILABLE` (Airtable's own error for an expired offset) and the client starts over. Response `{"records": [{"id", "createdTime", "fields"}], "offset"?}`. `filterByFormula`, `view` and other unsupported parameters return `422` with a hint to use `/r/v1`; they are never ignored silently. A list runs under the same protections as `/r/v1` (§5.1): its own `query_only` connection, at most 4 queries at once, cancelled after 5 s (`504`), and the read key's 120 requests per minute, shared with `/r/v1`. Sorting by a field reads the whole table; the record quota bounds that.
+- **Errors in Airtable's shape**, so existing client error handling keeps working: `{"error": {"type": "...", "message": "..."}}` with `401 AUTHENTICATION_REQUIRED`, `403 INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND`, `404 NOT_FOUND` (the table does not exist and automatic creation is off or the table limit is reached), `422 INVALID_REQUEST_UNKNOWN` / `UNKNOWN_FIELD_NAME` / `INVALID_VALUE_FOR_COLUMN` / `INVALID_RECORDS`, `429 RATE_LIMIT_REACHED`. Two types are TelemetryLite's own: `422 RECORD_LIMIT_REACHED` (quota, §10.2) and `422 IDEMPOTENCY_KEY_REUSED` (§10.4). Also `503` when the writer queue is full (clients that only accept `200` already keep the record and retry).
+- **Not implemented**: `PATCH` / `PUT` (update and `performUpsert`), `DELETE`, `GET /{recordId}`, the meta API; they return `405` / `404` in the same error shape. Updating through a public write key would let anyone change other people's records, so upsert needs a design of its own.
+- **CORS** only on `/v0/*`: `Access-Control-Allow-Origin: *`, methods `GET, POST`, headers `Authorization, Content-Type, Idempotency-Key, X-TL-User, X-TL-Session, X-TL-Test`, `Access-Control-Max-Age: 86400`. Safe because these endpoints authenticate with a bearer key, not a cookie; `/api/*` stays without CORS.
+- **Body limits** as in §4.3 (2 MB, gzip accepted).
+
+### 10.4 Write path
+
+- The writer channel carries an enum: `Signals(Vec<Signal>)` or `Records(RecordBatch, oneshot::Sender<Result<…>>)`. There is still exactly one writer thread.
+- The writer validates the batch against the table definition, creates the table or fields in open mode, inserts the records, commits, and only then answers through the oneshot. **`200` therefore means the records are on disk.** Signals keep their fire-and-forget path; records are few and worth the wait.
+- A commit can still succeed while the `200` is lost (connection dropped, client gave up), and a retry would then store the records twice. A client that cares sends an optional **`Idempotency-Key`** header (any string up to 128 characters, for example a UUID kept with the pending submission). The request's fingerprint is the SHA-256 of everything that decides what gets stored: method, base id, table name, the decompressed body and the `X-TL-*` headers. The writer looks the key up in `record_request` inside the same transaction: a known key with the same fingerprint returns the original response, rebuilt from the stored record ids, without writing; a known key with a different fingerprint (another body, table, user or test flag) returns `422 IDEMPOTENCY_KEY_REUSED`, so a reused key can never swallow a different submission; a new key is stored together with the records. Only the fingerprint and the created record ids are kept (a replay rebuilds the response from the records), and every new key creates at least one record, so the number of entries is bounded by the record quota and the rate limit. Keys are kept for 24 hours. Without the header a request behaves as in Airtable, which has no such mechanism.
+- The writer prefers neither kind: a records message is handled in the order it arrives, after any signal batch already being written.
+- Rate limit per key and client IP, in memory (the IP is used for the counter only and never stored): 60 records per minute. Above it: `429`.
+
+### 10.5 Optional extensions (headers, so the body stays Airtable's)
+
+- `X-TL-User: <id>` → `user_hash`, hashed exactly like a signal's `clientUser` (§4.3). Records join with a user's events only when the client sends the same string its telemetry SDK uses as the user; with the TelemetryDeck SDK that means setting the user explicitly (its default is not exposed to the app).
+- `X-TL-Session: <id>` → `session_id`. `X-TL-Test: 1` → `is_test`.
+- All three are optional and are TelemetryLite's own; a request without them is a plain Airtable request.
+
+### 10.6 Reading and the admin UI
+
+- **Admin UI**, a new **Tables** page: table list, a grid of records (newest first, paging, filter by field value, test data hidden like events), per-field summaries by type (rating: average, distribution, trend, NPS when 0–10; select: shares; text: latest entries), editing `admin_only` fields, field definitions and mode, CSV export.
+- **Read API**: `GET /r/v1/` lists tables and their fields and points to `/v0` for listing records. `/r/v1/query` later gains `source=records` (for example `avg(fields.Rating)` by week), and a join from records to the same users' events.
+- **Agent prompts**: the integration prompt gains a short "collect feedback / surveys" section with Swift, Kotlin and browser `fetch` snippets; the analysis prompt mentions the tables.
+
+### 10.7 Migrating an existing Airtable client
+
+This works without code changes only for a client that uses what §10.3 offers: `POST` create (single or batch, `typecast`) and `GET` list with `pageSize`, `offset`, `fields[]` and `sort`. A client that updates, upserts, deletes or reads single records, uses the meta API, or lists with `filterByFormula` or a `view` gets `405` / `404` / `422` and must be changed first (for lists: read everything with paging and filter on the client, or use `/r/v1`).
+
+1. Change the base URL from `https://api.airtable.com` to the server, keep the path (`/v0/{base}/{table}`).
+2. Replace the Airtable token: the write-only token with a write key, a read token with a read key. A client that both creates and lists with one token needs both keys, one per call: a write key is public and must never read (§10.3).
+3. If different clients address the same table by its `tbl…` id and by its name, add the second spelling as a name of the same table (§10.3).
+4. Optional: set fields that must be validated (a 1–5 rating, say) to their types in the UI, or switch the table to strict; send `Idempotency-Key` from clients that retry.
+
+Existing Airtable data is not copied; a one-off import script (reading with an Airtable read token, writing through the admin API) can come later.
+
+Regression tests (`scripts/regress.py`) must cover, as a condition for releasing M1, the shapes real clients use: a single-record feedback post from iOS / Android, a batched web survey post with `typecast`, a list with paging, the error shapes, a CORS preflight, and that a write key can neither list records nor reach `/r/v1`. Also: the same table name in two bases stays separate, a table reached by two names after aliasing, a retried request with the same `Idempotency-Key` stores its records once (and the same key with another body, table or `X-TL-User` is refused), automatic creation turned off, a `GET` of an unknown table creating nothing, a missing `required` field rejecting the whole batch, paging through 100 records created in one batch with `pageSize=10` without repeats or gaps, a name never resolving to another app's table, limits and the automatic-creation setting surviving a restart, a locked table rejecting a junk field while a normal submission still succeeds, an admin edit counting towards the quota, and the quota rejecting a write.
+
+### 10.8 Code layout and milestones
+
+New `src/records.rs` (the `/v0` handlers, validation, Airtable error mapping, CORS); the writer and migrations in `src/db.rs`; admin endpoints in `src/admin.rs`; the Tables page in `web/index.html`.
+
+1. **M1**: schema v3, `POST` / `GET /v0`, open mode and locking a table (strict), `required`, CORS, acknowledged writes, `Idempotency-Key`, rate limits, quota and the automatic-creation setting, a read-only Tables page with the lock action, regression tests.
+2. **M2**: editing field definitions (types, options, deletion), `admin_only` fields, table names and merging, per-field summaries, CSV export, record retention.
+3. **M3**: `X-TL-*` headers and the join with events, `/r/v1` support, agent prompts and docs in both languages, the import script.
+4. **Later**: attachments (screenshots), a hosted survey page, updates and upsert from clients, replies visible to the user.
+
+## 11. Not implemented yet / deliberately skipped
 
 - Pre-aggregated daily statistics (queries scan the indexed raw table; fine for the intended scale, add a roll-up table if it gets slow).
 - Per-key rate limiting on the write path (backpressure plus nginx `limit_req` cover it; the read API has its own limit), `last_used_at` on keys.
