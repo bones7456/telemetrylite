@@ -186,7 +186,7 @@ scripts/         install.sh(服务器安装)、deploy.sh(从源码部署)、rele
 
 ## 10. 记录:问卷、评分与反馈(规划中)
 
-> 状态:**设计稿,尚未实现。** 本文其余部分描述的是已发布的系统。
+> 状态:**M1 已实现,尚未发布**(§10.8);M2、M3 仍是设计稿。本文其余部分描述的是已发布的系统。
 
 App 还需要收集少量、由人填写的结构化数据:App 内意见反馈、星级评分、问卷答案。现在这类数据通常经 REST API 发到 Airtable,只写令牌直接打包在 App 或网页里。TelemetryLite 在事件之外增加**表与记录**,用**同一个写入 key** 访问,API **兼容 Airtable records API 的新建与列出操作**,只做新建和列出的客户端改服务器地址和令牌即可切换。Airtable 的其他操作不提供(§10.3、§10.7)。
 
@@ -265,7 +265,7 @@ ALTER TABLE app ADD COLUMN auto_create_tables INTEGER NOT NULL DEFAULT 1;
 | `date` | ISO 8601 字符串 | |
 | `email`、`url` | 字符串,校验格式 | |
 
-- **open**(默认):表在第一次写入时创建(建在该请求的 base id 和表名下),字段在第一次收到它的值时创建。类型按这个值推断:字符串 → `text`,数字 → `number`,布尔 → `checkbox`,字符串数组 → `multi_select`。之后的值必须符合该类型(带 `typecast` 时,数字字段也接受 `"4"`)。管理员可以修改字段的类型或选项,只影响之后的写入。
+- **open**(默认):表在第一次写入时创建(建在该请求的 base id 和表名下),字段在第一次收到它的值时创建。类型按这个值推断:字符串 → `text`,数字 → `number`,布尔 → `checkbox`,字符串数组 → `multi_select`。之后的值必须符合该类型(带 `typecast` 时,数字字段也接受 `"4"`)。open 模式只会放宽类型:`text` 字段收到超过 1 KB 的字符串时变为 `long_text`。管理员可以修改字段的类型或选项,只影响之后的写入。
 - **strict**:字段定义由管理员确定;未知字段、类型不符、超出范围的值、未知选项一律 `422` 拒绝。
 - 两种模式下,标记为 `required` 的客户端可写字段都必须出现且非空(空字符串算缺失);否则以 `422` 拒绝,批量请求整批拒绝。`required` 与 `admin_only` 不能同时设置(管理 API 会拒绝),所以表永远不会变得无法写入。
 - **open 模式信任第一个写入者。** 写入 key 是公开的,任何人都可以抢先写入,定下字段类型(把评分当字符串发,它就成了 `text`),或者塞垃圾字段直到上限。open 模式是给起步用的;真实数据进来之后,管理员**锁定这张表**:一个操作,保留当前字段并切到 strict(表里一有记录,Tables 页就会提示)。锁定前后,管理员都可以改正推断错的类型、删除垃圾字段(删除字段会把它的值从所有记录里去掉)。
@@ -290,7 +290,7 @@ OPTIONS /v0/*                          CORS 预检  无需 key
   - 单条:`{"fields": {...}, "typecast"?: bool}` → `200 {"id": "rec…", "createdTime": "2026-11-24T08:00:00.000Z", "fields": {...}}`
   - 批量:`{"records": [{"fields": {...}}, ...], "typecast"?: bool}` → `200 {"records": [...]}`。Airtable 每次最多 10 条;TelemetryLite 最多接受 100 条。
   - 批量是全部成功或全部失败:有一条无效就拒绝整个请求,与 Airtable 一致。
-- **列出**:`pageSize`(≤ 100,默认 100)、`offset`(上一页返回的不透明游标)、`fields[]`、`sort[0][field]` / `sort[0][direction]`;默认按创建时间升序(Airtable 不指定 view 时的默认顺序)。任何排序最后都以记录 `id` 作为同值时的次序(同一批记录的创建时间是同一毫秒)。无论按哪个字段排序,`offset` 都很短:只包含最后一条记录的 `id` 和排序参数的哈希,服务端再读回该记录的排序值。所以分页不会重复或漏掉记录,字段值也不会出现在 URL 或代理日志里。如果那条记录已被删除或排序参数变了,返回 `422 LIST_RECORDS_ITERATOR_NOT_AVAILABLE`(Airtable 自己用于 offset 失效的错误),客户端从头重新列。响应 `{"records": [{"id", "createdTime", "fields"}], "offset"?}`。`filterByFormula`、`view` 等不支持的参数返回 `422` 并提示改用 `/r/v1`,绝不悄悄忽略。列出请求和 `/r/v1` 受同样的保护(§5.1):独立的 `query_only` 连接、最多 4 个并发、5 秒后取消(`504`),以及读取 key 每分钟 120 次的限额(与 `/r/v1` 共用)。按字段排序会读整张表,由记录配额限定其规模。
+- **列出**:`pageSize`(≤ 100,默认 100)、`offset`(上一页返回的不透明游标)、`fields[]`、`sort[0][field]` / `sort[0][direction]`;默认按创建时间升序(Airtable 不指定 view 时的默认顺序)。任何排序最后都以记录 `id` 作为同值时的次序(同一批记录的创建时间是同一毫秒)。无论按哪个字段排序,`offset` 都很短:只包含最后一条记录的 `id` 和排序参数的哈希,服务端再读回该记录的排序值。所以分页不会重复或漏掉记录,字段值也不会出现在 URL 或代理日志里。如果那条记录已被删除或排序参数变了,返回 `422 LIST_RECORDS_ITERATOR_NOT_AVAILABLE`(Airtable 自己用于 offset 失效的错误),客户端从头重新列。响应 `{"records": [{"id", "createdTime", "fields"}], "offset"?}`;带 `X-TL-Test` 发送的记录也包含在内(Tables 页会分开显示)。`filterByFormula`、`view` 等不支持的参数返回 `422` 并提示改用 `/r/v1`,绝不悄悄忽略。列出请求和 `/r/v1` 受同样的保护(§5.1):独立的 `query_only` 连接、最多 4 个并发、5 秒后取消(`504`),以及读取 key 每分钟 120 次的限额(与 `/r/v1` 共用)。按字段排序会读整张表,由记录配额限定其规模。
 - **错误沿用 Airtable 的格式**,现有客户端的错误处理继续有效:`{"error": {"type": "...", "message": "..."}}`,包括 `401 AUTHENTICATION_REQUIRED`、`403 INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND`、`404 NOT_FOUND`(表不存在,且自动建表已关闭或表数已达上限)、`422 INVALID_REQUEST_UNKNOWN` / `UNKNOWN_FIELD_NAME` / `INVALID_VALUE_FOR_COLUMN` / `INVALID_RECORDS`、`429 RATE_LIMIT_REACHED`。有两种类型是 TelemetryLite 自己的:`422 RECORD_LIMIT_REACHED`(配额,§10.2)和 `422 IDEMPOTENCY_KEY_REUSED`(§10.4)。另外,写入队列满时 `503`(只认 `200` 的客户端本来就会暂存并重试)。
 - **不实现**:`PATCH` / `PUT`(更新和 `performUpsert`)、`DELETE`、`GET /{recordId}`、meta API;以同样的错误格式返回 `405` / `404`。经公开的写入 key 做更新会让任何人都能改别人的记录,所以 upsert 需要单独设计。
 - **CORS** 只开在 `/v0/*`:`Access-Control-Allow-Origin: *`,方法 `GET, POST`,请求头 `Authorization, Content-Type, Idempotency-Key, X-TL-User, X-TL-Session, X-TL-Test`,`Access-Control-Max-Age: 86400`。这些接口用 Bearer key 认证、不用 cookie,所以是安全的;`/api/*` 仍然不开 CORS。
@@ -302,7 +302,7 @@ OPTIONS /v0/*                          CORS 预检  无需 key
 - 写线程按表定义校验这批记录,open 模式下按需建表或加字段,插入记录、提交事务,然后才通过 oneshot 回复。**所以 `200` 表示记录已经落盘。** signal 仍走入队即返回的路径;记录量少,值得等这一下。
 - 事务提交成功后,`200` 仍可能丢失(连接断开、客户端放弃等待),这时重试会把记录存两遍。在意这一点的客户端可以带可选的 **`Idempotency-Key`** 请求头(不超过 128 个字符的任意字符串,例如和待发送内容一起保存的 UUID)。请求指纹是决定存什么的全部内容的 SHA-256:方法、base id、表名、解压后的请求体和 `X-TL-*` 请求头。写线程在同一事务里查 `record_request`:已知 key 且指纹相同时,按保存的记录 id 重建并返回原来的响应,不再写入;已知 key 但指纹不同(请求体、表、用户或测试标记不同)时返回 `422 IDEMPOTENCY_KEY_REUSED`,所以重复使用的 key 绝不会吞掉另一次提交;新 key 与记录一起保存。只保存指纹和新建记录的 id(回放时由记录重建响应),而且每个新 key 至少创建一条记录,所以条目数受记录配额和限流约束。key 保留 24 小时。不带这个请求头时,行为与 Airtable 相同(Airtable 没有这种机制)。
 - 写线程不偏向任何一类:记录消息按到达顺序处理,排在正在写入的 signal 批次之后。
-- 按 key 加客户端 IP 在内存中限流(IP 只用于计数,从不存储):每分钟 60 条记录,超出返回 `429`。
+- 按 key 加客户端 IP 在内存中限流(IP 只用于计数,从不存储):每分钟 120 条记录,保证一个 100 条的满批次总能通过,超出返回 `429`。
 
 ### 10.5 可选扩展(用请求头,body 保持 Airtable 格式)
 
@@ -333,9 +333,9 @@ Airtable 里已有的数据不会自动复制;以后可以写一个一次性导�
 
 新增 `src/records.rs`(`/v0` 处理、校验、Airtable 错误映射、CORS);写线程和迁移在 `src/db.rs`;管理接口在 `src/admin.rs`;Tables 页在 `web/index.html`。
 
-1. **M1**:schema v3,`POST` / `GET /v0`,open 模式与锁定表(strict),`required`,CORS,提交后确认的写入,`Idempotency-Key`,限流,配额与自动建表开关,带锁定操作的只读 Tables 页,回归测试。
+1. **M1**(已实现):schema v3,`POST` / `GET /v0`,open 模式与锁定表(strict),`required`,`X-TL-*` 请求头,CORS,提交后确认的写入,`Idempotency-Key`,限流,配额与自动建表开关,带锁定操作的只读 Tables 页,回归测试。
 2. **M2**:编辑字段定义(类型、选项、删除),`admin_only` 字段,表名与合并,按字段汇总,CSV 导出,记录保留期。
-3. **M3**:`X-TL-*` 请求头与事件关联,`/r/v1` 支持,双语的 agent 提示词和文档,导入脚本。
+3. **M3**:与事件关联,`/r/v1` 支持,双语的 agent 提示词和文档,导入脚本。
 4. **以后**:附件(截图)、托管的问卷页、客户端更新与 upsert、用户可见的回复。
 
 ## 11. 暂未实现 / 有意跳过

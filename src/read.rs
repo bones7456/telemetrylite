@@ -14,13 +14,13 @@ use axum::{
 };
 use rusqlite::{Connection, ToSql};
 use serde_json::{Map, Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::{Arc, Mutex}, time::Duration};
 
 type S = State<Arc<AppState>>;
 type RR = Result<Response, ApiErr>;
 
 /// Requests per read key per minute, and the time a single query may run.
-const RATE_PER_MIN: u32 = 120;
+pub(crate) const RATE_PER_MIN: u32 = 120;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAY: i64 = 86_400_000;
 
@@ -90,7 +90,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 /// Unix ms → `2026-11-09T08:30:00Z`.
-fn iso(ms: i64) -> String {
+pub(crate) fn iso(ms: i64) -> String {
     let (days, rem) = (ms.div_euclid(DAY), ms.rem_euclid(DAY) / 1000);
     let (y, m, d) = civil_from_days(days);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
@@ -280,15 +280,7 @@ async fn auth(State(st): S, mut req: Request, next: Next) -> Response {
         Some(i) if !i.read => return err(StatusCode::FORBIDDEN, "wrong_key_type", "this is a write key (tl_…); it can only report events", "use a read key (tlr_…) for /r/v1/*"),
         Some(i) => i,
     };
-    let now = now_ms();
-    let wait = {
-        let mut m = st.read_rate.lock().unwrap();
-        let e = m.entry(hash).or_insert((now, 0));
-        if now - e.0 >= 60_000 { *e = (now, 0); }
-        e.1 += 1;
-        (e.1 > RATE_PER_MIN).then(|| (60_000 - (now - e.0)).max(1000) / 1000)
-    };
-    if let Some(secs) = wait {
+    if let Some(secs) = window_hit(&st.read_rate, hash, 1, RATE_PER_MIN) {
         let mut r = err(StatusCode::TOO_MANY_REQUESTS, "rate_limited", &format!("more than {RATE_PER_MIN} requests per minute for this key"), "slow down, or fetch /r/v1/overview once instead of many small calls");
         r.headers_mut().insert(header::RETRY_AFTER, secs.to_string().parse().unwrap());
         return r;
@@ -297,16 +289,34 @@ async fn auth(State(st): S, mut req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+/// Fixed one-minute window per `key`: adds `n` and returns the seconds to wait once the total exceeds `limit`.
+pub(crate) fn window_hit(m: &Mutex<HashMap<String, (i64, u32)>>, key: String, n: u32, limit: u32) -> Option<i64> {
+    let now = now_ms();
+    let mut m = m.lock().unwrap();
+    if m.len() > 10_000 {
+        m.retain(|_, e| now - e.0 < 60_000);
+    }
+    let e = m.entry(key).or_insert((now, 0));
+    if now - e.0 >= 60_000 { *e = (now, 0); }
+    e.1 = e.1.saturating_add(n);
+    (e.1 > limit).then(|| (60_000 - (now - e.0)).max(1000) / 1000)
+}
+
 /// Runs `f` on its own read-only connection: at most 4 queries at once, cancelled after `QUERY_TIMEOUT`.
 async fn run<T: Send + 'static>(st: &Arc<AppState>, f: impl FnOnce(&Connection) -> Result<T, ApiErr> + Send + 'static) -> Result<T, ApiErr> {
-    let _slot = st.read_slots.acquire().await.map_err(|_| ApiErr::from(rusqlite::Error::InvalidQuery))?;
+    run_ro(st, f).await
+}
+
+/// `run` for callers with their own error type (the `/v0` list answers in Airtable's error shape).
+pub(crate) async fn run_ro<T: Send + 'static, Er: From<rusqlite::Error> + Send + 'static>(st: &Arc<AppState>, f: impl FnOnce(&Connection) -> Result<T, Er> + Send + 'static) -> Result<T, Er> {
+    let _slot = st.read_slots.acquire().await.map_err(|_| Er::from(rusqlite::Error::InvalidQuery))?;
     let conn = crate::db::open(&st.db_path)?;
     conn.execute_batch("PRAGMA query_only=ON")?;
     let handle = conn.get_interrupt_handle();
     let timer = tokio::spawn(async move { tokio::time::sleep(QUERY_TIMEOUT).await; handle.interrupt(); });
     let out = tokio::task::spawn_blocking(move || f(&conn)).await;
     timer.abort();
-    out.map_err(|_| ApiErr::from(rusqlite::Error::InvalidQuery))?
+    out.map_err(|_| Er::from(rusqlite::Error::InvalidQuery))?
 }
 
 // ---------- output ----------

@@ -19,6 +19,7 @@ main:has(.wide){max-width:min(1800px,100%)}
 body:has(.wide) header{padding-inline:16px}
 .kvs{display:flex;flex-wrap:wrap;gap:0 16px}.kvs>div{white-space:nowrap}.kvs>details{flex-basis:100%}
 td.nw{white-space:nowrap}
+td.rec{white-space:pre-wrap;word-break:break-word;max-width:420px;vertical-align:top}
 footer{text-align:center;color:var(--mute);font-size:12px;padding:24px}
 h2{margin:0 0 16px;font-size:20px}h3{margin:0 0 12px;font-size:15px;font-weight:600}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:16px}
@@ -35,6 +36,8 @@ h2{margin:0 0 16px;font-size:20px}h3{margin:0 0 12px;font-size:15px;font-weight:
 .bar span+span{color:var(--mute);flex:none}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
 input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:0 10px;height:32px}
+input[type=checkbox]{height:auto;padding:0;margin:0}
+label:has(>input[type=checkbox]){display:inline-flex;align-items:center;gap:6px}
 button{cursor:pointer}button.p{background:var(--accent);border-color:var(--accent);color:#fff}button.d{color:var(--danger)}
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--mute);font-weight:600}td.m{font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all}
@@ -157,6 +160,16 @@ Steps:
     allPlatforms: 'All platforms', platformLabel: 'Platform',
     refresh: 'Refresh', autoRefresh: 'Auto refresh', autoOff: 'Off (manual)', auto10: 'Every 10 s', auto30: 'Every 30 s',
     auto60: 'Every 1 min', auto300: 'Every 5 min', updatedAt: ts => `Updated ${ts}`, refreshFailed: 'Refresh failed',
+    tabTables: 'Tables', colTable: 'Table', colRecords: 'Records', colFields: 'Fields', colStructure: 'Structure', colWhere: 'Location',
+    tablesUsage: (n, lim, mb, mblim) => `Records: ${n} of ${lim} · storage ${mb} of ${mblim} MB`,
+    noTables: 'No tables yet. A table is created by the first record a client sends with a write key; the request format is Airtable\'s:',
+    tablesNote: 'Records come from POST /v0/<base>/<table> with a write key and are listed with a read key at GET /v0/<base>/<table> (compatible with Airtable\'s create and list).',
+    modeOpen: 'Open', modeStrict: 'Locked', lock: 'Lock structure', unlock: 'Unlock',
+    lockHint: 'Open: anyone with the write key can add fields. Lock the table once real data has arrived.',
+    backToTables: '← All tables', titlePh: 'Display name', noRecords: 'No records',
+    recordsTitle: 'Records (surveys, ratings, feedback)', autoCreate: 'Create a table on its first record',
+    recordLimit: 'Record limit', bytesLimit: 'Storage limit', mbUnit: 'MB',
+    recordsHint: 'Turn automatic creation off once your tables exist, so a leaked write key cannot create tables. Writes beyond the limits are refused.',
   },
   zh: {
     logout: '退出', adminPassword: '管理员密码', login: '登录', wrongPassword: '密码错误',
@@ -244,6 +257,16 @@ Steps:
     allPlatforms: '全部平台', platformLabel: '平台',
     refresh: '刷新', autoRefresh: '自动刷新', autoOff: '关闭(手动)', auto10: '每 10 秒', auto30: '每 30 秒',
     auto60: '每 1 分钟', auto300: '每 5 分钟', updatedAt: ts => `更新于 ${ts}`, refreshFailed: '刷新失败',
+    tabTables: '表格', colTable: '表', colRecords: '记录', colFields: '字段', colStructure: '结构', colWhere: '地点',
+    tablesUsage: (n, lim, mb, mblim) => `记录 ${n} / ${lim} 条 · 存储 ${mb} / ${mblim} MB`,
+    noTables: '还没有表。客户端用写入 key 发出第一条记录时会自动建表;请求格式与 Airtable 相同:',
+    tablesNote: '记录经 POST /v0/<base>/<table> 用写入 key 写入,用读取 key 经 GET /v0/<base>/<table> 列出(兼容 Airtable 的新建与列出)。',
+    modeOpen: '开放', modeStrict: '已锁定', lock: '锁定结构', unlock: '解锁',
+    lockHint: '开放:持有写入 key 的任何人都能新增字段。真实数据进来后请锁定。',
+    backToTables: '← 全部表', titlePh: '显示名称', noRecords: '没有记录',
+    recordsTitle: '记录(问卷、评分、反馈)', autoCreate: '收到第一条记录时自动建表',
+    recordLimit: '记录上限', bytesLimit: '存储上限', mbUnit: 'MB',
+    recordsHint: '表建好后关闭自动建表,泄露的写入 key 就不能再建表。超出上限的写入会被拒绝。',
   },
 };
 // 默认英语;用户选择的语言记在浏览器本地(存储不可用时退回英语)
@@ -484,7 +507,7 @@ async function appsView() {
     apps.length ? null : h('div', { class: 'mute' }, t('noApps')));
 }
 
-const TABS = [['overview', 'tabOverview'], ['users', 'tabUsers'], ['events', 'tabEvents'], ['types', 'tabTypes'], ['errors', 'tabErrors'], ['settings', 'tabSettings']];
+const TABS = [['overview', 'tabOverview'], ['users', 'tabUsers'], ['events', 'tabEvents'], ['types', 'tabTypes'], ['errors', 'tabErrors'], ['tables', 'tabTables'], ['settings', 'tabSettings']];
 // Header: app switcher; below it the three headline numbers; then the tabs.
 const appShell = (app, tab, ...kids) => {
   const sw = h('select', { 'aria-label': 'App', onchange: e => { location.hash = `#/app/${e.target.value}/${tab}`; } },
@@ -641,6 +664,65 @@ async function eventsView(app) {
     h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {}, h('thead', {}, h('tr', {}, ['colTime', 'colEvent', 'colEnv', 'colParams'].map(x => h('th', {}, t(x))))), tbody)), more);
 }
 
+// ---- tables and records (Airtable-compatible /v0) ----
+const fieldText = v => Array.isArray(v) ? v.join(', ') : typeof v === 'boolean' ? (v ? '✓' : '') : String(v);
+const tableName = tb => tb.title || tb.names.map(n => n.name).join(' / ');
+const MB = b => (b / 1048576).toFixed(1);
+
+async function tablesView(app, tid) {
+  if (tid) return recordsView(app, tid);
+  const content = h('div'), status = h('span', { class: 'mute' });
+  const update = async () => {
+    const { tables, usage: u } = await api('GET', `/apps/${app.id}/tables`);
+    const setMode = async (tb, mode) => { await api('PATCH', `/apps/${app.id}/tables/${tb.id}`, { mode }); await update(); };
+    const sample = `curl -X POST "${location.origin}/v0/main/Feedback" \\\n  -H "Authorization: Bearer <WRITE_KEY>" -H "Content-Type: application/json" \\\n  -d '{"fields": {"Rating": 5, "Comment": "Great app"}}'`;
+    content.replaceChildren(
+      h('div', { class: 'mute', style: 'margin-bottom:12px' }, t('tablesUsage', u.records, u.record_limit, MB(u.bytes), Math.round(u.record_bytes_limit / 1048576))),
+      tables.length ? h('div', { class: 'card', style: 'overflow:auto' }, h('table', {},
+        h('thead', {}, h('tr', {}, ['colTable', 'colFields'].map(x => h('th', {}, t(x))), h('th', { class: 'num' }, t('colRecords')), h('th', {}, t('colLast')), h('th', {}, t('colStructure')))),
+        h('tbody', {}, tables.map(tb => h('tr', {},
+          h('td', {}, h('a', { href: `#/app/${app.id}/tables/${tb.id}` }, tableName(tb)), h('div', { class: 'mute' }, tb.names.map(n => `${n.base_id} / ${n.name}`).join(', '))),
+          h('td', { class: 'mute' }, tb.fields.map(f => `${f.name}: ${f.type}`).join(', ')),
+          h('td', { class: 'num' }, tb.record_count), h('td', { class: 'mute' }, tb.last_ts ? when(tb.last_ts) : '—'),
+          h('td', { class: 'nw' }, tb.mode === 'strict'
+            ? [t('modeStrict'), ' · ', h('a', { onclick: () => setMode(tb, 'open') }, t('unlock'))]
+            : [t('modeOpen'), ' ', h('button', { class: tb.record_count ? 'p' : '', onclick: () => setMode(tb, 'strict') }, t('lock'))])))))) : null,
+      tables.some(tb => tb.mode !== 'strict') ? h('div', { class: 'mute' }, t('lockHint')) : null,
+      tables.length ? h('div', { class: 'mute' }, t('tablesNote')) : h('div', { class: 'card' }, h('div', { class: 'mute', style: 'margin-bottom:8px' }, t('noTables')), h('pre', {}, sample)));
+  };
+  await update();
+  status.textContent = t('updatedAt', nowLabel());
+  return appShell(app, 'tables', h('div', { class: 'row' }, h('span', { class: 'sp' }), ...refreshControls(update, status)), content);
+}
+
+async function recordsView(app, tid) {
+  const tb = (await api('GET', `/apps/${app.id}/tables`)).tables.find(x => x.id === tid);
+  if (!tb) throw new Error(404);
+  let rows = [];
+  const tbody = h('tbody'), more = h('button', {}, t('loadMore')), status = h('span', { class: 'mute' }), empty = h('div', { class: 'mute' });
+  const load = async reset => {
+    const before = !reset && rows.length ? `&before=${rows.at(-1).created_at}.${rows.at(-1).id}` : '';
+    const page = await api('GET', `/apps/${app.id}/tables/${tid}/records?test=${getQ().test}${before}`);
+    if (reset) { rows = []; tbody.replaceChildren(); }
+    rows.push(...page);
+    for (const r of page) tbody.append(h('tr', {},
+      h('td', { class: 'nw' }, when(r.created_at), r.is_test ? ' 🧪' : ''),
+      tb.fields.map(f => h('td', { class: 'rec' }, r.fields?.[f.name] == null ? '' : fieldText(r.fields[f.name]))),
+      h('td', { class: 'mute nw' }, [countryName(r.country), cityName(r.city)].filter(Boolean).join(' / '))));
+    more.style.display = page.length < 100 ? 'none' : '';
+    empty.textContent = rows.length ? '' : t('noRecords');
+  };
+  await load(true);
+  status.textContent = t('updatedAt', nowLabel());
+  const title = h('input', { placeholder: t('titlePh'), value: tb.title || '', maxlength: 100 });
+  title.addEventListener('change', () => api('PATCH', `/apps/${app.id}/tables/${tid}`, { title: title.value }));
+  const sel = h('select', { onchange: e => { setQ('test', +e.target.value); load(true); } }, [[0, t('live')], [1, t('testData')]].map(([v, l]) => h('option', { value: v, selected: v === getQ().test }, l)));
+  return appShell(app, 'tables',
+    h('div', { class: 'row' }, h('a', { href: `#/app/${app.id}/tables` }, t('backToTables')), title, h('span', { class: 'mute' }, tb.names.map(n => `${n.base_id} / ${n.name}`).join(', ')), sel, h('span', { class: 'sp' }), ...refreshControls(() => load(true), status)),
+    h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, t('colTime')), tb.fields.map(f => h('th', {}, f.title || f.name)), h('th', {}, t('colWhere')))), tbody), empty), more);
+}
+
 // Prompt for AI coding agents, filled with this server's URL, the app id and (once issued) the write key.
 // Keep in sync with docs/AGENT_PROMPT*.md.
 const analysisPrompt = key => t('analysisPrompt').split('<SERVER_URL>').join(location.origin).split('<READ_KEY>').join(key || '<READ_KEY>');
@@ -648,6 +730,8 @@ const agentPrompt = (app, key) => t('agentPrompt').split('<SERVER_URL>').join(lo
 
 async function settingsView(app) {
   const name = h('input', { value: app.name }), days = h('input', { type: 'number', value: app.retention_days, style: 'width:90px' });
+  const autoCreate = h('input', { type: 'checkbox', checked: app.auto_create_tables ? true : false });
+  const recLimit = h('input', { type: 'number', min: 1, value: app.record_limit, style: 'width:110px' }), recMb = h('input', { type: 'number', min: 1, value: Math.round(app.record_bytes_limit / 1048576), style: 'width:90px' });
   // The key name is required; it defaults to the current local time, e.g. "2026-11-08 06:20".
   const stamp = () => { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
   const label = h('input', { placeholder: t('keyLabelPh'), value: stamp(), maxlength: 100 }), fresh = h('div'), labelErr = h('span', { class: 'mute', style: 'color:var(--danger)' });
@@ -723,11 +807,15 @@ async function settingsView(app) {
       h('table', { class: 'keys' }, h('thead', {}, h('tr', {}, ['colLabel', 'colPrefix', 'colCreated', ''].map(x => h('th', {}, x && t(x))))), readBody),
     h('div', { class: 'sub' }, h('h3', {}, t('analysisTitle')), h('div', { class: 'mute', style: 'margin-bottom:8px' }, t('analysisHint')), aBox,
       h('div', { class: 'row', style: 'margin:8px 0 0' }, h('button', { class: 'p', onclick: copyAnalysis }, t('agentCopy')), aCopied, h('span', { class: 'sp' }), aNote))),
+    h('div', { class: 'card' }, h('h3', {}, t('recordsTitle')),
+      h('div', { class: 'row' }, h('label', {}, autoCreate, ' ', t('autoCreate')), t('recordLimit'), recLimit, t('bytesLimit'), recMb, t('mbUnit'),
+        h('button', { class: 'p', onclick: async () => { await api('PATCH', `/apps/${app.id}`, { auto_create_tables: autoCreate.checked, record_limit: +recLimit.value, record_bytes_limit: Math.round(+recMb.value * 1048576) }); route(); } }, t('save'))),
+      h('div', { class: 'mute' }, t('recordsHint'))),
     h('div', { class: 'card' }, h('h3', {}, t('danger')),
       h('button', { class: 'd', onclick: async () => { if (confirm(t('deleteConfirm', app.name))) { await api('DELETE', `/apps/${app.id}`); location.hash = '#/'; } } }, t('deleteApp'))));
 }
 
-const VIEWS = { overview: overviewView, users: usersView, events: eventsView, types: typesView, errors: errorsView, settings: settingsView };
+const VIEWS = { overview: overviewView, users: usersView, events: eventsView, types: typesView, errors: errorsView, tables: tablesView, settings: settingsView };
 async function route() {
   clearInterval(timer); runCurrent = null;
   const parts = location.hash.slice(2).split('/');
@@ -737,7 +825,7 @@ async function route() {
     else if (parts[0] === 'app' && parts[1]) {
       const [app, summary, apps, platforms] = await Promise.all([api('GET', `/apps/${parts[1]}`), api('GET', `/apps/${parts[1]}/summary`), api('GET', '/apps'), api('GET', `/apps/${parts[1]}/platforms`)]);
       app.summary = summary; app.apps = apps; app.platforms = platforms;
-      view = await (VIEWS[parts[2]] || overviewView)(app);
+      view = await (VIEWS[parts[2]] || overviewView)(app, parts[3]);
     } else view = await appsView();
     $app.replaceChildren(view);
     schedule();

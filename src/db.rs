@@ -35,10 +35,42 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
 }
 
 /// Database schema version, stored in `PRAGMA user_version`.
-/// Version 1 is the schema of every release up to 0.1.8; version 2 adds `api_key.kind` ('write' or 'read'). To change the schema, bump this and append a
+/// Version 1 is the schema of every release up to 0.1.8; version 2 adds `api_key.kind` ('write' or 'read'); version 3 adds
+/// tables and records (DESIGN.md §10). To change the schema, bump this and append a
 /// step to `MIGRATIONS` (step N upgrades version N to N+1); existing databases are migrated on start.
-const SCHEMA_VERSION: i64 = 2;
-const MIGRATIONS: &[&str] = &["ALTER TABLE api_key ADD COLUMN kind TEXT NOT NULL DEFAULT 'write'"];
+const SCHEMA_VERSION: i64 = 3;
+const MIGRATIONS: &[&str] = &["ALTER TABLE api_key ADD COLUMN kind TEXT NOT NULL DEFAULT 'write'", RECORDS_V3];
+
+const RECORDS_V3: &str = "
+CREATE TABLE record_table (
+  id TEXT PRIMARY KEY, app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  title TEXT, fields TEXT NOT NULL DEFAULT '[]', mode TEXT NOT NULL DEFAULT 'open', retention_days INTEGER,
+  record_count INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+  UNIQUE(app_id, id)
+);
+CREATE TABLE record_table_name (
+  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  base_id TEXT NOT NULL, name TEXT NOT NULL, table_id TEXT NOT NULL,
+  PRIMARY KEY(app_id, base_id, name),
+  FOREIGN KEY(app_id, table_id) REFERENCES record_table(app_id, id) ON DELETE CASCADE
+);
+CREATE TABLE record_request (
+  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  idem_key TEXT NOT NULL, fingerprint TEXT NOT NULL, record_ids TEXT NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY(app_id, idem_key)
+);
+CREATE INDEX record_request_created ON record_request(created_at);
+CREATE TABLE record (
+  id TEXT PRIMARY KEY, table_id TEXT NOT NULL REFERENCES record_table(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, source TEXT NOT NULL,
+  user_hash TEXT, session_id TEXT, is_test INTEGER NOT NULL DEFAULT 0,
+  country TEXT, region TEXT, city TEXT, fields TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX record_table_created ON record(table_id, created_at, id);
+ALTER TABLE app ADD COLUMN record_limit INTEGER NOT NULL DEFAULT 100000;
+ALTER TABLE app ADD COLUMN record_bytes_limit INTEGER NOT NULL DEFAULT 209715200;
+ALTER TABLE app ADD COLUMN auto_create_tables INTEGER NOT NULL DEFAULT 1;
+";
 
 /// Creates missing tables and applies pending migrations. Refuses a database written by a newer
 /// version, so an older binary (e.g. after a rollback) never works on a schema it does not know.
@@ -99,24 +131,47 @@ pub struct Signal {
     pub payload: String,
 }
 
+/// What the writer thread is asked to do. Signals are fire-and-forget; records are answered once committed.
+pub enum WriteMsg {
+    Signals(Vec<Signal>),
+    Records(Box<crate::records::Batch>, tokio::sync::oneshot::Sender<crate::records::Outcome>),
+}
+
 /// 单线程批量写入:队列里有多少就合并成一个事务,空闲时延迟最低,繁忙时自然批量。
-pub fn spawn_writer(path: String) -> (mpsc::Sender<Vec<Signal>>, JoinHandle<()>) {
-    let (tx, mut rx) = mpsc::channel::<Vec<Signal>>(1024);
+/// Records are handled in arrival order, after the signals that came before them have been written.
+pub fn spawn_writer(path: String) -> (mpsc::Sender<WriteMsg>, JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<WriteMsg>(1024);
     let handle = std::thread::spawn(move || {
         let mut conn = open(&path).expect("writer: open db");
-        while let Some(mut batch) = rx.blocking_recv() {
-            while batch.len() < 2000 {
-                match rx.try_recv() {
-                    Ok(mut more) => batch.append(&mut more),
-                    Err(_) => break,
+        while let Some(first) = rx.blocking_recv() {
+            let mut batch = Vec::new();
+            let mut next = Some(first);
+            while let Some(msg) = next.take() {
+                match msg {
+                    WriteMsg::Signals(mut s) => batch.append(&mut s),
+                    WriteMsg::Records(b, reply) => {
+                        flush(&mut conn, &mut batch);
+                        let _ = reply.send(crate::records::apply(&mut conn, *b));
+                    }
+                }
+                if batch.len() < 2000 {
+                    next = rx.try_recv().ok();
                 }
             }
-            if let Err(e) = insert(&mut conn, &batch) {
-                crate::i18n::log_tr!(error, "write failed, dropped {} events: {e}", "写入失败,丢弃 {} 条: {e}", batch.len());
-            }
+            flush(&mut conn, &mut batch);
         }
     });
     (tx, handle)
+}
+
+fn flush(conn: &mut Connection, batch: &mut Vec<Signal>) {
+    if batch.is_empty() {
+        return;
+    }
+    if let Err(e) = insert(conn, batch) {
+        crate::i18n::log_tr!(error, "write failed, dropped {} events: {e}", "写入失败,丢弃 {} 条: {e}", batch.len());
+    }
+    batch.clear();
 }
 
 fn insert(conn: &mut Connection, batch: &[Signal]) -> rusqlite::Result<()> {
@@ -149,8 +204,11 @@ pub fn purge_expired(conn: &Connection) -> rusqlite::Result<usize> {
             [now_ms()],
         )?;
         total += n;
-        if n < 10000 {return Ok(total);}
+        if n < 10000 {break;}
     }
+    // Idempotency-Key entries are only kept for 24 hours (DESIGN.md §10.4).
+    conn.execute("DELETE FROM record_request WHERE created_at < ?", [now_ms() - 86_400_000])?;
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -189,6 +247,32 @@ mod tests {
         init(&c).unwrap();
         let kind: String = c.query_row("SELECT kind FROM api_key WHERE id='k'", [], |r| r.get(0)).unwrap();
         assert_eq!(kind, "write");
+    }
+
+    #[test]
+    fn version_2_database_gets_record_tables_and_app_limits() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(MIGRATIONS[0]).unwrap();
+        c.execute_batch("PRAGMA user_version = 2").unwrap();
+        c.execute("INSERT INTO app(id,name,created_at) VALUES('a','n',1)", []).unwrap();
+        init(&c).unwrap();
+        assert_eq!(version(&c), 3);
+        let (limit, auto): (i64, i64) = c.query_row("SELECT record_limit, auto_create_tables FROM app", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((limit, auto), (100_000, 1));
+        init(&c).unwrap(); // a restart runs no step twice
+        assert_eq!(version(&c), 3);
+    }
+
+    #[test]
+    fn a_table_name_cannot_point_at_another_apps_table() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        init(&c).unwrap();
+        c.execute_batch("INSERT INTO app(id,name,created_at) VALUES('a','A',1),('b','B',1);
+            INSERT INTO record_table(id,app_id,created_at) VALUES('tbl_b','b',1);").unwrap();
+        let r = c.execute("INSERT INTO record_table_name(app_id,base_id,name,table_id) VALUES('a','x','t','tbl_b')", []);
+        assert!(r.is_err(), "the composite foreign key must refuse it");
     }
 
     #[test]

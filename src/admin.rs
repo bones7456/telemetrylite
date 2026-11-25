@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, ToSql, types::ValueRef};
@@ -98,6 +98,9 @@ pub fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/apps/{id}/versions", get(versions))
         .route("/api/apps/{id}/errors", get(errors))
         .route("/api/apps/{id}/events", get(events))
+        .route("/api/apps/{id}/tables", get(tables_list))
+        .route("/api/apps/{id}/tables/{tid}", patch(table_update))
+        .route("/api/apps/{id}/tables/{tid}/records", get(table_records))
         .layer(middleware::from_fn_with_state(st, require_auth));
     Router::new().route("/api/login", post(login)).route("/api/logout", post(logout)).merge(authed)
 }
@@ -158,7 +161,7 @@ async fn apps_list(State(st): S) -> R {
 }
 
 async fn app_get(State(st): S, Path(id): Path<String>) -> R {
-    let rows = with_db(&st, move |c| q(c, "SELECT id, name, created_at, retention_days FROM app WHERE id=?", &[&id])).await?;
+    let rows = with_db(&st, move |c| q(c, "SELECT id, name, created_at, retention_days, record_limit, record_bytes_limit, auto_create_tables FROM app WHERE id=?", &[&id])).await?;
     rows.into_iter().next().map(Json).ok_or(E(StatusCode::NOT_FOUND))
 }
 
@@ -166,6 +169,10 @@ async fn app_get(State(st): S, Path(id): Path<String>) -> R {
 struct AppBody {
     name: Option<String>,
     retention_days: Option<i64>,
+    /// Records (DESIGN.md §10.2): quota and whether a write may create a table.
+    record_limit: Option<i64>,
+    record_bytes_limit: Option<i64>,
+    auto_create_tables: Option<bool>,
 }
 
 async fn app_create(State(st): S, Json(b): Json<AppBody>) -> R {
@@ -184,6 +191,15 @@ async fn app_update(State(st): S, Path(id): Path<String>, Json(b): Json<AppBody>
         }
         if let Some(d) = b.retention_days {
             c.execute("UPDATE app SET retention_days=? WHERE id=?", rusqlite::params![d.clamp(1, 3650), id])?;
+        }
+        if let Some(n) = b.record_limit {
+            c.execute("UPDATE app SET record_limit=? WHERE id=?", rusqlite::params![n.clamp(1, 10_000_000), id])?;
+        }
+        if let Some(n) = b.record_bytes_limit {
+            c.execute("UPDATE app SET record_bytes_limit=? WHERE id=?", rusqlite::params![n.clamp(1 << 20, 10 << 30), id])?;
+        }
+        if let Some(a) = b.auto_create_tables {
+            c.execute("UPDATE app SET auto_create_tables=? WHERE id=?", rusqlite::params![a, id])?;
         }
         Ok(())
     }).await?;
@@ -407,4 +423,76 @@ async fn events(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<St
          FROM signal WHERE app_id=?1 AND (?2 IS NULL OR type=?2) AND (?3 IS NULL OR id<?3) AND (?5 IS NULL OR os = ?5)
          ORDER BY id DESC LIMIT ?4", &[&id, &kind, &before, &limit, &os])).await?;
     Ok(Json(Value::Array(rows)))
+}
+
+// ---------- tables and records (DESIGN.md §10) ----------
+
+/// Parses the JSON text columns that SQLite hands back as strings.
+fn json_cols(mut rows: Vec<Value>, cols: &[&str]) -> Vec<Value> {
+    for r in &mut rows {
+        for c in cols {
+            if let Some(s) = r[*c].as_str() {
+                r[*c] = serde_json::from_str(s).unwrap_or(Value::Null);
+            }
+        }
+    }
+    rows
+}
+
+async fn tables_list(State(st): S, Path(id): Path<String>) -> R {
+    let (tables, usage) = with_db(&st, move |c| {
+        let tables = q(c,
+            "SELECT t.id, t.title, t.mode, t.fields, t.record_count, t.bytes, t.created_at,
+               (SELECT max(created_at) FROM record WHERE table_id = t.id) AS last_ts,
+               (SELECT json_group_array(json_object('base_id', base_id, 'name', name)) FROM record_table_name WHERE table_id = t.id) AS names
+             FROM record_table t WHERE t.app_id = ? ORDER BY t.created_at", &[&id])?;
+        let usage = q(c,
+            "SELECT (SELECT coalesce(sum(record_count), 0) FROM record_table WHERE app_id = app.id) AS records,
+               (SELECT coalesce(sum(bytes), 0) FROM record_table WHERE app_id = app.id) AS bytes,
+               record_limit, record_bytes_limit, auto_create_tables
+             FROM app WHERE id = ?", &[&id])?;
+        Ok((tables, usage))
+    }).await?;
+    let usage = usage.into_iter().next().ok_or(E(StatusCode::NOT_FOUND))?;
+    Ok(Json(json!({ "tables": json_cols(tables, &["fields", "names"]), "usage": usage })))
+}
+
+#[derive(Deserialize)]
+struct TableBody {
+    title: Option<String>,
+    /// "open" or "strict" (locking keeps the current fields)
+    mode: Option<String>,
+}
+
+async fn table_update(State(st): S, Path((id, tid)): Path<(String, String)>, Json(b): Json<TableBody>) -> R {
+    if b.mode.as_deref().is_some_and(|m| m != "open" && m != "strict") || b.title.as_ref().is_some_and(|t| t.chars().count() > 100) {
+        return Err(E(StatusCode::BAD_REQUEST));
+    }
+    let n = with_db(&st, move |c| {
+        let mut n = 0;
+        if let Some(m) = &b.mode {
+            n += c.execute("UPDATE record_table SET mode=? WHERE id=? AND app_id=?", [m, &tid, &id])?;
+        }
+        if let Some(t) = &b.title {
+            let t = t.trim();
+            n += c.execute("UPDATE record_table SET title=? WHERE id=? AND app_id=?", rusqlite::params![(!t.is_empty()).then_some(t), tid, id])?;
+        }
+        Ok(n)
+    }).await?;
+    if n == 0 { Err(E(StatusCode::NOT_FOUND)) } else { Ok(Json(json!({}))) }
+}
+
+/// Newest first, 100 per page; `before=<created_at>.<id>` continues after the last row of the previous page.
+async fn table_records(State(st): S, Path((id, tid)): Path<(String, String)>, Query(p): Query<HashMap<String, String>>) -> R {
+    let test: i64 = p.get("test").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let before = p.get("before").and_then(|v| v.split_once('.')).and_then(|(ts, rid)| Some((ts.parse::<i64>().ok()?, rid.to_string())));
+    let rows = with_db(&st, move |c| {
+        let base = "SELECT r.id, r.created_at, r.is_test, r.country, r.city, r.fields FROM record r JOIN record_table t ON t.id = r.table_id
+                    WHERE r.table_id = ? AND t.app_id = ? AND r.is_test = ?";
+        match before {
+            Some((ts, rid)) => q(c, &format!("{base} AND (r.created_at, r.id) < (?, ?) ORDER BY r.created_at DESC, r.id DESC LIMIT 100"), &[&tid, &id, &test, &ts, &rid]),
+            None => q(c, &format!("{base} ORDER BY r.created_at DESC, r.id DESC LIMIT 100"), &[&tid, &id, &test]),
+        }
+    }).await?;
+    Ok(Json(Value::Array(json_cols(rows, &["fields"]))))
 }

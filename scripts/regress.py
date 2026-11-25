@@ -340,6 +340,127 @@ def run():
     check("rate limit is per key", rd("/r/v1/", rkey_b)[0] == 200)
     req("DELETE", f"/api/apps/{ra_app}"); req("DELETE", f"/api/apps/{rb_app}")
 
+    print("== records: Airtable-compatible /v0")
+    app = req("POST", "/api/apps", {"name": "Records"})[1]["id"]
+    wk, wk2, wk3 = (req("POST", f"/api/apps/{app}/keys", {"label": l})[1]["key"] for l in ("rec", "rec2", "burst"))
+    rk = req("POST", f"/api/apps/{app}/keys", {"label": "rec-read", "kind": "read"})[1]["key"]
+    def at(method, path, body=None, k=None, extra=None, raw=None):   # no session cookie: only the bearer key authenticates
+        h = {"Authorization": f"Bearer {k or wk}", **(extra or {})}
+        saved, cookie["v"] = cookie["v"], None
+        try: return req(method, path, body, h, raw)
+        finally: cookie["v"] = saved
+    iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    # the shapes real clients send: iOS / Android single-record feedback, a web survey in batches with typecast
+    s, j, _, r = at("POST", "/v0/appBase1/tblFeedback", {"fields": {"Comment": "Love it", "DeviceModel": "iPhone (iOS 18.2)", "AppVersion": "3.1.2", "SubmissionDate": iso, "Rating": 4}})
+    check("single-record create (iOS / Android shape) is 200", s == 200, str(j))
+    check("the response is Airtable's: id rec…, createdTime with milliseconds, the stored fields", j and re.fullmatch(r"rec[0-9A-Za-z]{14}", j["id"]) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", j["createdTime"]) and j["fields"]["Rating"] == 4, str(j))
+    check("a create answers with CORS headers", r.getheader("access-control-allow-origin") == "*")
+    s, j, _, _ = at("POST", "/v0/appBase1/tblFeedback", {"fields": {"Comment": "No stars", "AppVersion": "3.1.2"}})
+    check("a record without the optional Rating is 200 and has no Rating", s == 200 and "Rating" not in j["fields"], str(j))
+    rows = [{"fields": {"Session": "sess-1", "Sound": f"sound{i}", "Comment": "", "Lang": "en", "Score": 1 + i % 5}} for i in range(10)]
+    s, j, _, _ = at("POST", "/v0/appBase1/Ratings", {"records": rows, "typecast": True})
+    check("batched create with typecast (web survey shape) is 200 with 10 records", s == 200 and len(j["records"]) == 10, str(j)[:200])
+    check("empty values are not stored (as in Airtable)", all("Comment" not in x["fields"] for x in j["records"]))
+    s, j, _, _ = at("POST", "/v0/appBase1/Requests", {"records": [{"fields": {"Session": "sess-1", "Wish": "ocean", "Other": "", "Lang": "en", "Played": "rain, wind", "Rated": 3, "Habit": "every_night", "Playback": ""}}], "typecast": True})
+    check("survey answers with empty choices are 200", s == 200 and "Playback" not in j["records"][0]["fields"], str(j))
+
+    print("-- auth and errors")
+    for path, body, k, code, typ, why in [
+        ("/v0/b/t", {"fields": {"a": 1}}, "tl_wrong", 401, "AUTHENTICATION_REQUIRED", "an unknown key"),
+        ("/v0/b/t", {"fields": {"a": 1}}, rk, 403, "INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND", "a read key cannot create"),
+        ("/v0/b/t", {"records": []}, None, 422, "INVALID_RECORDS", "an empty records list"),
+        ("/v0/b/t", {"records": [{"fields": {"n": i}} for i in range(101)]}, None, 422, "INVALID_RECORDS", "more than 100 records"),
+        ("/v0/b/t", {"fields": {"a": 1}, "performUpsert": {"fieldsToMergeOn": ["a"]}}, None, 422, "INVALID_REQUEST_UNKNOWN", "upsert is refused, not ignored"),
+        ("/v0/b/t", {"fields": {"a": {"nested": 1}}}, None, 422, "INVALID_VALUE_FOR_COLUMN", "an object value"),
+        ("/v0/meta/bases", {"fields": {}}, None, 404, "NOT_FOUND", "the meta API"),
+    ]:
+        s, j, _, _ = at("POST", path, body, k)
+        check(f"POST error: {why} -> {code} {typ}", s == code and j and j["error"]["type"] == typ and j["error"]["message"], str(j)[:200])
+    s, j, _, _ = at("POST", "/v0/b/t", raw=b"{oops", extra={"content-type": "application/json"}); check("malformed JSON -> 422 INVALID_REQUEST_UNKNOWN", s == 422 and j["error"]["type"] == "INVALID_REQUEST_UNKNOWN")
+    s, j, _, _ = req("POST", "/v0/b/t", {"fields": {"a": 1}}); check("no key -> 401 AUTHENTICATION_REQUIRED", s == 401 and j["error"]["type"] == "AUTHENTICATION_REQUIRED", str(j))
+    s, j, _, _ = at("POST", "/v0/appBase1/tblFeedback", {"fields": {"Rating": "four"}}); check("a wrong type without typecast -> 422 INVALID_VALUE_FOR_COLUMN", s == 422 and j["error"]["type"] == "INVALID_VALUE_FOR_COLUMN" and "Rating" in j["error"]["message"], str(j))
+    for method in ("PATCH", "PUT", "DELETE"):
+        s, j, _, _ = at(method, "/v0/appBase1/tblFeedback", {"records": []}); check(f"{method} -> 405 in Airtable's error shape", s == 405 and j["error"]["type"] == "METHOD_NOT_ALLOWED", str(j))
+    s, j, _, _ = at("GET", "/v0/appBase1/tblFeedback/recAAAAAAAAAAAAAA", k=rk); check("GET of a single record -> 404 NOT_FOUND", s == 404 and j["error"]["type"] == "NOT_FOUND")
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    c.request("OPTIONS", "/v0/appBase1/Ratings", headers={"Origin": "https://survey.example", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization,content-type,idempotency-key", **({"Host": args.host} if args.host else {})})
+    r = c.getresponse(); r.read()
+    check("CORS preflight: 204, any origin, Idempotency-Key allowed", r.status == 204 and r.getheader("access-control-allow-origin") == "*" and "Idempotency-Key" in (r.getheader("access-control-allow-headers") or "") and "POST" in (r.getheader("access-control-allow-methods") or ""))
+    check("the admin API stays without CORS", req("GET", "/api/apps")[3].getheader("access-control-allow-origin") is None)
+
+    print("-- list")
+    s, j, _, _ = at("GET", "/v0/appBase1/Ratings", k=wk); check("a write key cannot list (403)", s == 403 and j["error"]["type"] == "INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND")
+    s, j, _, _ = at("GET", "/v0/appBase1/Ratings", k=rk); check("list with a read key: 10 records, no offset", s == 200 and len(j["records"]) == 10 and "offset" not in j, str(j)[:200])
+    ids, off, pages = [], None, 0
+    while True:
+        s, j, _, _ = at("GET", "/v0/appBase1/Ratings?pageSize=3" + (f"&offset={urllib.parse.quote(off)}" if off else ""), k=rk); pages += 1
+        ids += [x["id"] for x in j["records"]]; off = j.get("offset")
+        if not off or pages > 10: break
+    check("paging with pageSize=3 and offset returns all 10 once (one batch shares a millisecond)", len(ids) == 10 and len(set(ids)) == 10 and pages == 4, f"{len(ids)} ids, {pages} pages")
+    ids, off = [], None
+    for _ in range(10):
+        s, j, _, _ = at("GET", "/v0/appBase1/Ratings?pageSize=4&sort%5B0%5D%5Bfield%5D=Score&sort%5B0%5D%5Bdirection%5D=desc" + (f"&offset={urllib.parse.quote(off)}" if off else ""), k=rk)
+        ids += [(x["id"], x["fields"]["Score"]) for x in j["records"]]; off = j.get("offset")
+        if not off: break
+    check("sort by a field, descending, paged: complete and ordered", len({i for i, _ in ids}) == 10 and [sc for _, sc in ids] == sorted([sc for _, sc in ids], reverse=True), str(ids))
+    s, j, _, _ = at("GET", "/v0/appBase1/Ratings?fields%5B%5D=Sound&pageSize=2", k=rk); check("fields[] keeps only the named fields", s == 200 and all(set(x["fields"]) == {"Sound"} for x in j["records"]), str(j)[:200])
+    for path, typ, why in [("/v0/appBase1/Ratings?filterByFormula=1", "INVALID_REQUEST_UNKNOWN", "filterByFormula is refused, not ignored"),
+                           ("/v0/appBase1/Ratings?view=Grid", "INVALID_REQUEST_UNKNOWN", "a view is refused"),
+                           ("/v0/appBase1/Ratings?pageSize=500", "INVALID_REQUEST_UNKNOWN", "pageSize above 100"),
+                           ("/v0/appBase1/Ratings?sort%5B0%5D%5Bfield%5D=Nope", "UNKNOWN_FIELD_NAME", "sorting by an unknown field"),
+                           ("/v0/appBase1/Ratings?offset=garbage", "LIST_RECORDS_ITERATOR_NOT_AVAILABLE", "a garbage offset")]:
+        s, j, _, _ = at("GET", path, k=rk); check(f"list error: {why} -> 422 {typ}", s == 422 and j["error"]["type"] == typ, str(j))
+    off = at("GET", "/v0/appBase1/Ratings?pageSize=3", k=rk)[1]["offset"]
+    s, j, _, _ = at("GET", f"/v0/appBase1/Ratings?pageSize=3&sort%5B0%5D%5Bfield%5D=Score&offset={urllib.parse.quote(off)}", k=rk)
+    check("an offset from another sort -> 422 LIST_RECORDS_ITERATOR_NOT_AVAILABLE", s == 422 and j["error"]["type"] == "LIST_RECORDS_ITERATOR_NOT_AVAILABLE")
+    tables_before = len(req("GET", f"/api/apps/{app}/tables")[1]["tables"])
+    s, j, _, _ = at("GET", "/v0/appBase1/NoSuchTable", k=rk)
+    check("GET of an unknown table is 404 and creates nothing", s == 404 and j["error"]["type"] == "NOT_FOUND" and len(req("GET", f"/api/apps/{app}/tables")[1]["tables"]) == tables_before)
+
+    print("-- namespaces, idempotency, locking, limits")
+    at("POST", "/v0/appBase2/Ratings", {"fields": {"Sound": "other base"}})
+    check("the same table name in another base is a separate table", len(at("GET", "/v0/appBase2/Ratings", k=rk)[1]["records"]) == 1 and len(at("GET", "/v0/appBase1/Ratings", k=rk)[1]["records"]) == 10)
+    idem = {"Idempotency-Key": "submission-1"}
+    a1 = at("POST", "/v0/appBase1/Idem", {"fields": {"Comment": "once"}}, wk2, idem)
+    a2 = at("POST", "/v0/appBase1/Idem", {"fields": {"Comment": "once"}}, wk2, idem)
+    check("a retry with the same Idempotency-Key returns the same record and stores it once", a1[0] == 200 and a2[0] == 200 and a1[1]["id"] == a2[1]["id"] and len(at("GET", "/v0/appBase1/Idem", k=rk)[1]["records"]) == 1, f"{a1[1]} {a2[1]}")
+    for body, path, extra, why in [({"fields": {"Comment": "changed"}}, "/v0/appBase1/Idem", {}, "another body"), ({"fields": {"Comment": "once"}}, "/v0/appBase1/Idem2", {}, "another table"),
+                                   ({"fields": {"Comment": "once"}}, "/v0/appBase1/Idem", {"X-TL-User": "someone"}, "another X-TL-User")]:
+        s, j, _, _ = at("POST", path, body, wk2, {**idem, **extra}); check(f"the same Idempotency-Key with {why} -> 422 IDEMPOTENCY_KEY_REUSED", s == 422 and j["error"]["type"] == "IDEMPOTENCY_KEY_REUSED", str(j))
+    tl = req("GET", f"/api/apps/{app}/tables")[1]
+    fb = next(x for x in tl["tables"] if any(n["name"] == "tblFeedback" for n in x["names"]))
+    check("admin: tables list names, inferred fields and counts", fb["record_count"] == 2 and fb["mode"] == "open" and {f["name"]: f["type"] for f in fb["fields"]}.get("Rating") == "number" and fb["names"] == [{"base_id": "appBase1", "name": "tblFeedback"}], str(fb)[:300])
+    check("admin: usage counts records against the quota", tl["usage"]["records"] >= 14 and tl["usage"]["record_limit"] == 100000)
+    check("admin: lock a table", req("PATCH", f"/api/apps/{app}/tables/{fb['id']}", {"mode": "strict"})[0] == 200)
+    s, j, _, _ = at("POST", "/v0/appBase1/tblFeedback", {"fields": {"Comment": "ok", "Junk": "x"}}); check("a locked table refuses a new field (422 UNKNOWN_FIELD_NAME)", s == 422 and j["error"]["type"] == "UNKNOWN_FIELD_NAME", str(j))
+    check("a locked table still takes a normal submission", at("POST", "/v0/appBase1/tblFeedback", {"fields": {"Comment": "still fine", "Rating": 5}})[0] == 200)
+    check("admin: a bad mode is rejected (400)", req("PATCH", f"/api/apps/{app}/tables/{fb['id']}", {"mode": "frozen"})[0] == 400)
+    check("admin: another app cannot touch this table (404)", req("PATCH", f"/api/apps/00000000-0000-0000-0000-000000000000/tables/{fb['id']}", {"mode": "open"})[0] == 404)
+    at("POST", "/v0/appBase1/tblFeedback", {"fields": {"Comment": "from a test build"}}, extra={"X-TL-Test": "1", "X-TL-User": "u-42"})
+    live = req("GET", f"/api/apps/{app}/tables/{fb['id']}/records?test=0")[1]; test = req("GET", f"/api/apps/{app}/tables/{fb['id']}/records?test=1")[1]
+    check("admin: records newest first, test records apart (X-TL-Test)", len(live) == 3 and live[0]["fields"]["Comment"] == "still fine" and len(test) == 1 and test[0]["is_test"] == 1, f"{len(live)} {len(test)}")
+    check("admin: records paging with before=", len(req("GET", f"/api/apps/{app}/tables/{fb['id']}/records?test=0&before={live[0]['created_at']}.{live[0]['id']}")[1]) == 2)
+    check("turn automatic table creation off", req("PATCH", f"/api/apps/{app}", {"auto_create_tables": False})[0] == 200 and req("GET", f"/api/apps/{app}")[1]["auto_create_tables"] == 0)
+    s, j, _, _ = at("POST", "/v0/appBase1/BrandNew", {"fields": {"a": 1}}); check("with creation off, a new table -> 404 NOT_FOUND", s == 404 and j["error"]["type"] == "NOT_FOUND", str(j))
+    check("with creation off, existing tables still take records", at("POST", "/v0/appBase1/Ratings", {"fields": {"Sound": "late"}})[0] == 200)
+    used = req("GET", f"/api/apps/{app}/tables")[1]["usage"]["records"]
+    req("PATCH", f"/api/apps/{app}", {"record_limit": used + 1})
+    check("quota: the last record that fits is 200", at("POST", "/v0/appBase1/Ratings", {"fields": {"Sound": "fits"}})[0] == 200)
+    s, j, _, _ = at("POST", "/v0/appBase1/Ratings", {"fields": {"Sound": "too many"}}); check("quota: beyond the record limit -> 422 RECORD_LIMIT_REACHED", s == 422 and j["error"]["type"] == "RECORD_LIMIT_REACHED", str(j))
+    req("PATCH", f"/api/apps/{app}", {"record_limit": 100000, "auto_create_tables": True})
+    s, _, _, _ = at("POST", "/v0/appBase1/Burst", {"records": [{"fields": {"n": i}} for i in range(100)]}, wk3)
+    s2, j, _, r = at("POST", "/v0/appBase1/Burst", {"records": [{"fields": {"n": i}} for i in range(21)]}, wk3)
+    check("rate limit: a full batch of 100 passes, then 120 records per minute -> 429 RATE_LIMIT_REACHED with Retry-After", s == 200 and s2 == 429 and j["error"]["type"] == "RATE_LIMIT_REACHED" and int(r.getheader("retry-after")) >= 1, f"{s} {s2}")
+    other = req("POST", "/api/apps", {"name": "Records other"})[1]["id"]; ork = req("POST", f"/api/apps/{other}/keys", {"label": "r", "kind": "read"})[1]["key"]
+    check("another app's read key cannot see these tables (404)", at("GET", "/v0/appBase1/Ratings", k=ork)[0] == 404)
+    req("DELETE", f"/api/apps/{other}")
+    check("deleting the app removes its tables and records", req("DELETE", f"/api/apps/{app}")[0] == 200 and at("POST", "/v0/appBase1/Ratings", {"fields": {"a": 1}})[0] == 401)
+    if db_path:
+        with sqlite3.connect(db_path) as dbc:
+            left = dbc.execute("SELECT (SELECT COUNT(*) FROM record_table WHERE app_id=?) + (SELECT COUNT(*) FROM record_table_name WHERE app_id=?) + (SELECT COUNT(*) FROM record_request WHERE app_id=?)", (app, app, app)).fetchone()[0]
+            orphans = dbc.execute("SELECT COUNT(*) FROM record WHERE table_id NOT IN (SELECT id FROM record_table)").fetchone()[0]
+        check("no tables, names, idempotency entries or orphan records are left behind", left == 0 and orphans == 0, f"{left} {orphans}")
+
     if GEO:
         print("== GeoIP")
         app = req("POST", "/api/apps", {"name": "Geo"})[1]["id"]; key = req("POST", f"/api/apps/{app}/keys", {"label": "geo"})[1]["key"]

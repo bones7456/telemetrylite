@@ -1,6 +1,6 @@
 //! 两个写入入口:TelemetryDeck `/v2/` 与 OTLP `/v1/logs`(仅 Logs,protobuf/JSON)。
 
-use crate::{AppState, db::{Signal, now_ms}};
+use crate::{AppState, db::{Signal, WriteMsg, now_ms}};
 use axum::{
     Json,
     body::Bytes,
@@ -37,12 +37,12 @@ fn app_for_key(st: &AppState, key: &str) -> Result<String, StatusCode> {
     }
 }
 
-fn header_key(h: &HeaderMap) -> Option<&str> {
+pub(crate) fn header_key(h: &HeaderMap) -> Option<&str> {
     let bearer = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     bearer.or_else(|| h.get("x-api-key").and_then(|v| v.to_str().ok()))
 }
 
-fn client_ip(st: &AppState, peer: SocketAddr, h: &HeaderMap) -> IpAddr {
+pub(crate) fn client_ip(st: &AppState, peer: SocketAddr, h: &HeaderMap) -> IpAddr {
     let ip = peer.ip();
     if ip.is_loopback() || st.trusted.contains(&ip) {
         let fwd = h.get("x-forwarded-for").or_else(|| h.get("x-real-ip")).and_then(|v| v.to_str().ok());
@@ -53,7 +53,7 @@ fn client_ip(st: &AppState, peer: SocketAddr, h: &HeaderMap) -> IpAddr {
     ip
 }
 
-fn decode_body(h: &HeaderMap, body: Bytes) -> Result<Vec<u8>, StatusCode> {
+pub(crate) fn decode_body(h: &HeaderMap, body: Bytes) -> Result<Vec<u8>, StatusCode> {
     let gz = h.get(header::CONTENT_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
     if !gz {
         return Ok(body.to_vec());
@@ -256,7 +256,7 @@ fn enqueue(st: &AppState, batch: Vec<Signal>) -> Response {
     if batch.is_empty() {
         return StatusCode::OK.into_response();
     }
-    match st.tx.try_send(batch) {
+    match st.tx.try_send(WriteMsg::Signals(batch)) {
         Ok(()) => StatusCode::OK.into_response(),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response(),
     }
