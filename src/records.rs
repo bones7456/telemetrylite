@@ -7,7 +7,7 @@ use crate::{AppState, KeyInfo, db::{WriteMsg, now_ms}, ingest::{client_ip, decod
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{ConnectInfo, Path, Query, Request, State},
+    extract::{ConnectInfo, Path, Query, Request, State, rejection::BytesRejection},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, param
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 type S = State<Arc<AppState>>;
 
@@ -30,6 +30,8 @@ const LONG_TEXT_MAX: usize = 10 * 1024;
 const MAX_OPTIONS: usize = 100;
 /// Per write key and client IP; a full batch (`MAX_BATCH`) must fit.
 const RECORDS_PER_MIN: u32 = 120;
+/// KB of `/v0` request bodies that may be parsed or queued for the writer at once; past it a create gets 503.
+pub const QUEUE_KB: usize = 32 * 1024;
 const IDEM_MS: i64 = 86_400_000;
 
 // ---------- errors (Airtable's shape) ----------
@@ -123,11 +125,20 @@ fn infer(name: &str, v: &Value) -> Option<FieldDef> {
     Some(FieldDef { name: name.into(), kind: kind.into(), ..Default::default() })
 }
 
+/// `YYYY-MM-DD` (a real calendar day: no 2024-02-31) or an RFC 3339 timestamp.
 fn is_date(s: &str) -> bool {
     let b = s.as_bytes();
-    let ymd = b.len() == 10 && b[4] == b'-' && b[7] == b'-' && s.bytes().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
-        && (1..=12).contains(&s[5..7].parse::<u32>().unwrap_or(0)) && (1..=31).contains(&s[8..10].parse::<u32>().unwrap_or(0));
+    let ymd = b.len() == 10 && b[4] == b'-' && b[7] == b'-' && s.bytes().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) && {
+        let n = |r: std::ops::Range<usize>| s[r].parse::<u8>().unwrap_or(0);
+        time::Month::try_from(n(5..7)).is_ok_and(|m| time::Date::from_calendar_date(s[..4].parse().unwrap_or(0), m, n(8..10)).is_ok())
+    };
     ymd || time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).is_ok()
+}
+
+/// One rule for field names, wherever a field is created: every name can be used in `sort` (a JSON path) and in CSV.
+fn name_error(name: &str) -> Option<&'static str> {
+    (name.trim().is_empty() || name.len() > 255 || name.contains(['"', '\\']) || name.chars().any(char::is_control))
+        .then_some("field names must be 1 to 255 bytes, not blank, without quotes, backslashes or control characters")
 }
 
 fn is_email(s: &str) -> bool {
@@ -308,7 +319,14 @@ pub fn apply(conn: &mut Connection, b: Batch) -> Outcome {
             if &seen_fp != fp {
                 return Err(AtErr::invalid("IDEMPOTENCY_KEY_REUSED", "this Idempotency-Key was already used for a different request (another body, table or X-TL-* header); use a new key for a new submission"));
             }
-            return load(&tx, &serde_json::from_str::<Vec<String>>(&ids).unwrap_or_default());
+            let ids: Vec<String> = serde_json::from_str(&ids).unwrap_or_default();
+            let out = load(&tx, &ids)?;
+            if out.len() == ids.len() {
+                return Ok(out);
+            }
+            // The records are gone (their table was deleted, or retention purged them): a 200 with nothing in it would
+            // tell the client its submission is stored. Forget the key and handle the retry as a new request.
+            tx.execute("DELETE FROM record_request WHERE app_id=? AND idem_key=?", params![b.app_id, key])?;
         }
     }
     let table_id = match resolve(&tx, &b.app_id, &b.base_id, &b.table)? {
@@ -330,8 +348,8 @@ pub fn apply(conn: &mut Connection, b: Batch) -> Outcome {
                 None if strict => return Err(AtErr::invalid("UNKNOWN_FIELD_NAME", at(format!("Unknown field name: {name:?} (the table is locked; add the field in the admin UI first)")))),
                 None if is_empty(&v) => continue,
                 None => {
-                    if name.trim().is_empty() || name.len() > 255 {
-                        return Err(AtErr::bad(at("field names must be 1 to 255 bytes and not blank".into())));
+                    if let Some(e) = name_error(&name) {
+                        return Err(AtErr::bad(at(e.into())));
                     }
                     if defs.len() >= MAX_FIELDS {
                         return Err(AtErr::invalid("INVALID_RECORDS", at(format!("the table already has the maximum of {MAX_FIELDS} fields; {name:?} cannot be added"))));
@@ -399,6 +417,406 @@ pub fn apply(conn: &mut Connection, b: Batch) -> Outcome {
     }
     tx.commit()?;
     Ok(out)
+}
+
+// ---------- admin side (M2): field definitions, admin edits, names, merging, summaries, export, retention ----------
+
+const KINDS: [&str; 10] = ["text", "long_text", "number", "rating", "single_select", "multi_select", "checkbox", "date", "email", "url"];
+
+#[derive(Debug)]
+pub enum AdminErr {
+    NotFound,
+    Bad(String),
+    Db(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for AdminErr {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Db(e)
+    }
+}
+
+pub type AdminResult<T> = Result<T, AdminErr>;
+
+fn bad<T>(m: impl Into<String>) -> AdminResult<T> {
+    Err(AdminErr::Bad(m.into()))
+}
+
+/// Admin changes run on the admin connection; `BEGIN IMMEDIATE` serialises them with the writer thread,
+/// so an automatic field addition and an admin edit can never overwrite each other (DESIGN.md §10.2).
+fn immediate(c: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(c, TransactionBehavior::Immediate)
+}
+
+fn table_defs(c: &Connection, app: &str, tid: &str) -> AdminResult<Vec<FieldDef>> {
+    let s: String = c.query_row("SELECT fields FROM record_table WHERE id=? AND app_id=?", [tid, app], |r| r.get(0)).optional()?.ok_or(AdminErr::NotFound)?;
+    Ok(serde_json::from_str(&s).unwrap_or_default())
+}
+
+fn save_defs(c: &Connection, tid: &str, defs: &[FieldDef]) -> rusqlite::Result<()> {
+    c.execute("UPDATE record_table SET fields=? WHERE id=?", params![serde_json::to_string(defs).unwrap_or_default(), tid]).map(|_| ())
+}
+
+/// Recomputes a table's counters from its records, after changes that touch many records at once.
+fn recount(c: &Connection, tid: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE record_table SET record_count = (SELECT COUNT(*) FROM record WHERE table_id = ?1),
+           bytes = (SELECT coalesce(sum(length(CAST(fields AS BLOB))), 0) FROM record WHERE table_id = ?1) WHERE id = ?1",
+        [tid]).map(|_| ())
+}
+
+/// Checks a definition from the admin and drops the options that do not apply to its type.
+fn normalize(mut f: FieldDef) -> AdminResult<FieldDef> {
+    if let Some(e) = name_error(&f.name) {
+        return bad(e);
+    }
+    if !KINDS.contains(&f.kind.as_str()) {
+        return bad(format!("unknown field type {:?}", f.kind));
+    }
+    if f.required && f.admin_only {
+        return bad("a field cannot be both required and admin-only: clients could never write the table");
+    }
+    f.title = f.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    if f.title.as_ref().is_some_and(|t| t.chars().count() > 100) {
+        return bad("titles are at most 100 characters");
+    }
+    let k = f.kind.as_str();
+    if !matches!(k, "text" | "long_text" | "email" | "url") {
+        f.max_len = None;
+    }
+    let cap = if k == "long_text" { LONG_TEXT_MAX } else { TEXT_MAX };
+    if f.max_len.is_some_and(|n| n == 0 || n > cap) {
+        return bad(format!("max_len must be from 1 to {cap}"));
+    }
+    if !matches!(k, "number" | "rating") {
+        (f.min, f.max) = (None, None);
+    }
+    if f.min.is_some_and(|x| !x.is_finite()) || f.max.is_some_and(|x| !x.is_finite()) || matches!((f.min, f.max), (Some(a), Some(b)) if a > b) {
+        return bad("min and max must be numbers with min ≤ max");
+    }
+    if !matches!(k, "single_select" | "multi_select") {
+        f.options = None;
+    }
+    if let Some(o) = &mut f.options {
+        o.iter_mut().for_each(|s| *s = s.trim().to_string());
+        o.retain(|s| !s.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        if o.len() > MAX_OPTIONS || o.iter().any(|s| s.len() > TEXT_MAX || !seen.insert(s.clone())) {
+            return bad(format!("at most {MAX_OPTIONS} distinct options of up to {TEXT_MAX} bytes"));
+        }
+        if o.is_empty() {
+            f.options = None;
+        }
+    }
+    Ok(f)
+}
+
+/// Adds a field or replaces the definition of the field with the same name; applies to future writes only.
+pub fn put_field(c: &Connection, app: &str, tid: &str, f: FieldDef) -> AdminResult<Vec<FieldDef>> {
+    let f = normalize(f)?;
+    let tx = immediate(c)?;
+    let mut defs = table_defs(&tx, app, tid)?;
+    match defs.iter().position(|d| d.name == f.name) {
+        Some(i) => defs[i] = f,
+        None if defs.len() >= MAX_FIELDS => return bad(format!("a table has at most {MAX_FIELDS} fields")),
+        None => defs.push(f),
+    }
+    save_defs(&tx, tid, &defs)?;
+    tx.commit()?;
+    Ok(defs)
+}
+
+/// Removes a field and its values from every record of the table.
+pub fn delete_field(c: &Connection, app: &str, tid: &str, name: &str) -> AdminResult<()> {
+    let tx = immediate(c)?;
+    let mut defs = table_defs(&tx, app, tid)?;
+    let n = defs.len();
+    defs.retain(|d| d.name != name);
+    if defs.len() == n {
+        return Err(AdminErr::NotFound);
+    }
+    save_defs(&tx, tid, &defs)?;
+    // One statement, so a large table is never read into memory; field names never contain '"' or '\\' (name_error).
+    let path = format!("$.\"{name}\"");
+    tx.execute("UPDATE record SET fields=json_remove(fields, ?1) WHERE table_id=?2 AND json_type(fields, ?1) IS NOT NULL", params![path, tid])?;
+    recount(&tx, tid)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The admin sets or clears `admin_only` fields of one record (status, tags, notes). Never refused by the quota,
+/// but the difference in size counts towards it. Returns the record's new fields.
+pub fn edit_record(c: &Connection, app: &str, tid: &str, rid: &str, changes: Map<String, Value>) -> AdminResult<Map<String, Value>> {
+    let tx = immediate(c)?;
+    let defs = table_defs(&tx, app, tid)?;
+    let old: String = tx.query_row("SELECT fields FROM record WHERE id=? AND table_id=?", [rid, tid], |r| r.get(0)).optional()?.ok_or(AdminErr::NotFound)?;
+    let mut m = parse_map(&old);
+    for (name, v) in changes {
+        let Some(f) = defs.iter().find(|d| d.name == name) else { return bad(format!("unknown field {name:?}")) };
+        if !f.admin_only {
+            return bad(format!("{name:?} was written by the client and cannot be edited; only admin-only fields can"));
+        }
+        let val = if is_empty(&v) { Value::Null } else { check(f, &v, true).map_err(|e| AdminErr::Bad(format!("{name:?} {e}")))? };
+        if is_empty(&val) { m.remove(&name); } else { m.insert(name, val); }
+    }
+    let text = Value::Object(m.clone()).to_string();
+    // Always moves forward, even within one millisecond: list offsets use it to notice the edit.
+    tx.execute("UPDATE record SET fields=?, updated_at=max(?, updated_at + 1) WHERE id=?", params![text, now_ms(), rid])?;
+    tx.execute("UPDATE record_table SET bytes = bytes + ? WHERE id=?", params![text.len() as i64 - old.len() as i64, tid])?;
+    tx.commit()?;
+    Ok(m)
+}
+
+/// Another (base id, name) under which clients reach the same table.
+pub fn add_name(c: &Connection, app: &str, tid: &str, base: &str, name: &str) -> AdminResult<()> {
+    let (base, name) = (base.trim(), name.trim());
+    if base.is_empty() || name.is_empty() || base.len() > 255 || name.len() > 255 || base == "meta" {
+        return bad("base id and name must be 1 to 255 bytes (and the base id cannot be \"meta\")");
+    }
+    let tx = immediate(c)?;
+    table_defs(&tx, app, tid)?;
+    if let Some(other) = resolve(&tx, app, base, name)? {
+        return bad(if other == tid { "the table already has this name" } else { "this name already belongs to another table; merge the two tables instead" });
+    }
+    tx.execute("INSERT INTO record_table_name(app_id, base_id, name, table_id) VALUES(?,?,?,?)", [app, base, name, tid])?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn remove_name(c: &Connection, app: &str, tid: &str, base: &str, name: &str) -> AdminResult<()> {
+    let tx = immediate(c)?;
+    let n: i64 = tx.query_row("SELECT COUNT(*) FROM record_table_name WHERE table_id=? AND app_id=?", [tid, app], |r| r.get(0))?;
+    if n <= 1 {
+        return bad("a table keeps at least one name; delete the table instead");
+    }
+    if tx.execute("DELETE FROM record_table_name WHERE app_id=? AND base_id=? AND name=? AND table_id=?", [app, base, name, tid])? == 0 {
+        return Err(AdminErr::NotFound);
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Moves the records and names of `from` into `into` and deletes `from`. Fields of `into` keep their definitions;
+/// fields only `from` has are added.
+pub fn merge(c: &Connection, app: &str, into: &str, from: &str) -> AdminResult<()> {
+    if into == from {
+        return bad("pick another table to merge");
+    }
+    let tx = immediate(c)?;
+    let mut defs = table_defs(&tx, app, into)?;
+    for f in table_defs(&tx, app, from)? {
+        if !defs.iter().any(|d| d.name == f.name) {
+            defs.push(f);
+        }
+    }
+    if defs.len() > MAX_FIELDS {
+        return bad(format!("the merged table would have more than {MAX_FIELDS} fields; delete unused fields first"));
+    }
+    save_defs(&tx, into, &defs)?;
+    tx.execute("UPDATE record SET table_id=? WHERE table_id=?", [into, from])?;
+    tx.execute("UPDATE record_table_name SET table_id=? WHERE table_id=?", [into, from])?;
+    tx.execute("DELETE FROM record_table WHERE id=?", [from])?;
+    recount(&tx, into)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn delete_table(c: &Connection, app: &str, tid: &str) -> AdminResult<()> {
+    let tx = immediate(c)?;
+    if tx.execute("DELETE FROM record_table WHERE id=? AND app_id=?", [tid, app])? == 0 {
+        return Err(AdminErr::NotFound);
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Hourly: deletes records older than their table's `retention_days`. Returns the number deleted.
+pub fn purge(c: &Connection) -> rusqlite::Result<usize> {
+    let tables: Vec<String> = c.prepare("SELECT id FROM record_table WHERE retention_days IS NOT NULL")?
+        .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut total = 0;
+    for tid in tables {
+        let tx = immediate(c)?;
+        // Read again under the lock: the admin may have changed or turned off retention since the list above.
+        let Some(days) = tx.query_row("SELECT retention_days FROM record_table WHERE id=?", [&tid], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten() else { continue };
+        let n = tx.execute("DELETE FROM record WHERE table_id=? AND created_at < ?", params![tid, now_ms() - days * 86_400_000])?;
+        if n > 0 {
+            recount(&tx, &tid)?;
+        }
+        tx.commit()?;
+        total += n;
+    }
+    Ok(total)
+}
+
+/// A number from a value written before the field's type changed, too ("8" in a field that is now a number).
+fn as_num(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }.filter(|x: &f64| x.is_finite())
+}
+
+const WEEK_MS: i64 = 7 * 86_400_000;
+/// 1970-01-05, the first Monday: weeks in summaries start on Monday (UTC).
+const MONDAY_MS: i64 = 4 * 86_400_000;
+
+/// Distinct values a summary counts per field; a select has at most `MAX_OPTIONS`, so only open text goes past it.
+const SHARE_CAP: usize = 1000;
+
+/// One field's running totals, so a summary reads each record once and never holds the table in memory.
+#[derive(Default)]
+struct Acc {
+    count: usize,
+    n: usize,
+    sum: f64,
+    min: f64,
+    max: f64,
+    /// rounded ratings inside the scale -> count
+    dist: std::collections::BTreeMap<i64, usize>,
+    weeks: std::collections::BTreeMap<i64, (f64, i64)>,
+    /// value -> (count, order of first appearance); `None` once text turns out to have too many distinct values
+    shares: Option<HashMap<String, (usize, usize)>>,
+    latest: Vec<(i64, Value)>,
+}
+
+/// Per-field summaries by type for the Tables page: averages, distributions and weekly trends for numbers and
+/// ratings (NPS for 0–10), shares for selects and checkboxes, latest entries for text.
+pub fn summary(c: &Connection, app: &str, tid: &str, test: bool) -> AdminResult<Value> {
+    let defs = table_defs(c, app, tid)?;
+    let mut accs: Vec<Acc> = defs.iter().map(|_| Acc { shares: Some(HashMap::new()), min: f64::INFINITY, max: f64::NEG_INFINITY, ..Default::default() }).collect();
+    let mut records = 0usize;
+    let mut st = c.prepare("SELECT created_at, fields FROM record WHERE table_id=? AND is_test=? ORDER BY created_at DESC, id DESC")?;
+    let mut rows = st.query(params![tid, test])?;
+    while let Some(r) = rows.next()? {
+        records += 1;
+        let ts: i64 = r.get(0)?;
+        let m = parse_map(&r.get::<_, String>(1)?);
+        for (f, a) in defs.iter().zip(&mut accs) {
+            let Some(v) = m.get(&f.name).filter(|v| !is_empty(v)) else { continue };
+            a.count += 1;
+            if a.latest.len() < 5 {
+                a.latest.push((ts, v.clone()));
+            }
+            match f.kind.as_str() {
+                "number" | "rating" => {
+                    if let Some(x) = as_num(v) {
+                        (a.n, a.sum, a.min, a.max) = (a.n + 1, a.sum + x, a.min.min(x), a.max.max(x));
+                        let w = a.weeks.entry((ts - MONDAY_MS).div_euclid(WEEK_MS) * WEEK_MS + MONDAY_MS).or_default();
+                        w.0 += x;
+                        w.1 += 1;
+                        // Values outside the scale (written before the type or range changed) stay out of the distribution and NPS.
+                        let (lo, hi) = (f.min.unwrap_or(1.0) as i64, f.max.unwrap_or(5.0) as i64);
+                        if f.kind == "rating" && hi - lo <= 20 && (lo..=hi).contains(&(x.round() as i64)) {
+                            *a.dist.entry(x.round() as i64).or_default() += 1;
+                        }
+                    }
+                }
+                "single_select" | "multi_select" | "checkbox" | "text" => {
+                    let Some(shares) = &mut a.shares else { continue };
+                    let mut varied = false;
+                    let items = match v {
+                        Value::Array(x) => x.iter().map(|x| x.as_str().map_or_else(|| x.to_string(), String::from)).collect(),
+                        Value::String(s) => vec![s.clone()],
+                        other => vec![other.to_string()],
+                    };
+                    for s in items {
+                        let next = shares.len();
+                        match shares.get_mut(&s) {
+                            Some(e) => e.0 += 1,
+                            // Text with more than 20 distinct values is shown as latest entries, so stop counting it.
+                            None if f.kind == "text" && next == 20 => { varied = true; break }
+                            None if next < SHARE_CAP => { shares.insert(s, (1, next)); }
+                            None => {}
+                        }
+                    }
+                    if varied {
+                        a.shares = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let fields: Vec<Value> = defs.iter().zip(accs).map(|(f, a)| {
+        let mut out = json!({ "name": f.name, "type": f.kind, "title": f.title, "count": a.count });
+        match f.kind.as_str() {
+            "number" | "rating" => {
+                if a.n > 0 {
+                    out["avg"] = json!(a.sum / a.n as f64);
+                    out["min"] = json!(a.min);
+                    out["max"] = json!(a.max);
+                }
+                out["weeks"] = a.weeks.iter().rev().take(12).rev().map(|(w, (s, n))| json!({ "week": w, "avg": s / *n as f64, "n": n })).collect();
+                if f.kind == "rating" {
+                    let (lo, hi) = (f.min.unwrap_or(1.0) as i64, f.max.unwrap_or(5.0) as i64);
+                    let dist = a.dist;
+                    let n: usize = dist.values().sum();
+                    if hi - lo <= 20 {
+                        out["dist"] = (lo..=hi).map(|v| json!({ "v": v, "n": dist.get(&v).copied().unwrap_or(0) })).collect();
+                    }
+                    if (lo, hi) == (0, 10) && n > 0 {
+                        let share = |p: fn(&i64) -> bool| dist.iter().filter(|(v, _)| p(v)).map(|(_, c)| c).sum::<usize>() as f64 * 100.0 / n as f64;
+                        out["nps"] = json!((share(|x| *x >= 9) - share(|x| *x <= 6)).round());
+                    }
+                }
+            }
+            // Short text with few distinct, repeated values (platform, version, language) reads better as shares too.
+            "single_select" | "multi_select" | "checkbox" | "text" if a.shares.as_ref().is_some_and(|s| f.kind != "text" || s.len() * 2 <= a.count) => {
+                let mut n: Vec<(String, (usize, usize))> = a.shares.unwrap_or_default().into_iter().collect();
+                n.sort_by(|x, y| y.1.0.cmp(&x.1.0).then(x.1.1.cmp(&y.1.1)));
+                out["top"] = n.iter().take(20).map(|(v, (n, _))| json!({ "v": v, "n": n })).collect();
+                out["total"] = records.into();
+            }
+            _ => out["latest"] = a.latest.into_iter().map(|(ts, v)| json!({ "ts": ts, "v": v })).collect(),
+        }
+        out
+    }).collect();
+    Ok(json!({ "records": records, "fields": fields }))
+}
+
+fn csv_cell(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+}
+
+/// Text comes from public clients, so text that a spreadsheet would run as a formula gets a leading '.
+fn defuse(s: &str) -> String {
+    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() }
+}
+
+/// CSV with a UTF-8 BOM (so spreadsheets read non-ASCII text correctly): id, created time, the fields, location.
+/// Hands the file to `emit` in chunks of about 64 KB, so a large table is never held in memory; stops when `emit`
+/// returns false (the download was cancelled).
+pub fn export_csv(c: &Connection, app: &str, tid: &str, test: bool, mut emit: impl FnMut(String) -> bool) -> AdminResult<()> {
+    let defs = table_defs(c, app, tid)?;
+    let mut out = String::from("\u{feff}");
+    let head: Vec<String> = ["id", "createdTime"].into_iter().map(String::from).chain(defs.iter().map(|f| defuse(&f.name))).chain(["country".into(), "city".into()]).collect();
+    out += &head.iter().map(|s| csv_cell(s)).collect::<Vec<_>>().join(",");
+    out += "\r\n";
+    let mut st = c.prepare("SELECT id, created_at, fields, country, city FROM record WHERE table_id=? AND is_test=? ORDER BY created_at, id")?;
+    let mut rows = st.query(params![tid, test])?;
+    while let Some(r) = rows.next()? {
+        let m = parse_map(&r.get::<_, String>(2)?);
+        let mut line = vec![r.get::<_, String>(0)?, iso_ms(r.get(1)?)];
+        line.extend(defs.iter().map(|f| match m.get(&f.name) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => defuse(s),
+            Some(Value::Array(a)) => defuse(&a.iter().map(|x| x.as_str().map_or_else(|| x.to_string(), String::from)).collect::<Vec<_>>().join(", ")),
+            Some(v) => v.to_string(),
+        }));
+        line.push(r.get::<_, Option<String>>(3)?.unwrap_or_default());
+        line.push(r.get::<_, Option<String>>(4)?.unwrap_or_default());
+        out += &line.iter().map(|s| csv_cell(s)).collect::<Vec<_>>().join(",");
+        out += "\r\n";
+        if out.len() >= 64 * 1024 && !emit(std::mem::take(&mut out)) {
+            return Ok(());
+        }
+    }
+    if !out.is_empty() {
+        emit(out);
+    }
+    Ok(())
 }
 
 // ---------- HTTP ----------
@@ -494,13 +912,30 @@ fn parse_body(v: Value) -> Result<(Vec<Map<String, Value>>, bool, bool), AtErr> 
     Ok((out, single, typecast))
 }
 
+/// Whether a create is a retry of a submission stored in the last 24 hours (same key and fingerprint).
+fn is_replay(c: &Connection, app: &str, key: &str, fp: &str) -> bool {
+    c.query_row("SELECT 1 FROM record_request WHERE app_id=? AND idem_key=? AND fingerprint=? AND created_at > ?",
+        params![app, key, fp, now_ms() - IDEM_MS], |_| Ok(())).optional().ok().flatten().is_some()
+}
+
+fn busy() -> Response {
+    let mut r = AtErr::new(StatusCode::SERVICE_UNAVAILABLE, "SERVER_BUSY", "the server is busy; retry in a few seconds").into_response();
+    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    r
+}
+
 fn too_many(secs: i64, message: String) -> Response {
     let mut r = AtErr::new(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMIT_REACHED", message).into_response();
     r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
     r
 }
 
-async fn create(State(st): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path((base, table)): Path<(String, String)>, h: HeaderMap, body: Bytes) -> Response {
+async fn create(State(st): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path((base, table)): Path<(String, String)>, h: HeaderMap, body: Result<Bytes, BytesRejection>) -> Response {
+    // A body over the 2 MB limit gets an error in Airtable's shape too, not axum's plain-text rejection.
+    let body = match body {
+        Ok(b) => b,
+        Err(e) => return AtErr::new(e.status(), "INVALID_REQUEST_UNKNOWN", format!("the request body could not be read: {}", e.body_text())).into_response(),
+    };
     create_inner(st, peer, base, table, h, body).await.unwrap_or_else(IntoResponse::into_response)
 }
 
@@ -510,6 +945,13 @@ async fn create_inner(st: Arc<AppState>, peer: SocketAddr, base: String, table: 
         return Err(AtErr::new(StatusCode::FORBIDDEN, "INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND", "this is a read key (tlr_…); creating records needs a write key (tl_…)"));
     }
     check_path(&base, &table)?;
+    // Taken before decompressing and released by the writer, so many large requests at once cannot fill memory;
+    // a gzip body is charged what it may inflate to (8 MB).
+    let gz = h.get(header::CONTENT_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    let kb = if gz { 8 * 1024 } else { body.len().div_ceil(1024).max(1) };
+    let Ok(permit) = st.record_budget.clone().try_acquire_many_owned(kb as u32) else {
+        return Ok(busy());
+    };
     let raw = decode_body(&h, body).map_err(|_| AtErr::bad("the request body is not valid gzip"))?;
     let v: Value = serde_json::from_slice(&raw).map_err(|_| AtErr::bad("the request body is not valid JSON"))?;
     let (records, single, typecast) = parse_body(v)?;
@@ -521,9 +963,6 @@ async fn create_inner(st: Arc<AppState>, peer: SocketAddr, base: String, table: 
     let tl = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let (user, session, test) = (tl("x-tl-user"), tl("x-tl-session"), tl("x-tl-test"));
     let ip = client_ip(&st, peer, &h);
-    if let Some(secs) = crate::read::window_hit(&st.record_rate, format!("{hash}/{ip}"), records.len() as u32, RECORDS_PER_MIN) {
-        return Ok(too_many(secs, format!("more than {RECORDS_PER_MIN} records per minute from this client")));
-    }
     // Everything that decides what gets stored, so a reused key can never swallow a different submission.
     let mut fp = Sha256::new();
     for part in ["POST", &base, &table, user.as_deref().unwrap_or(""), session.as_deref().unwrap_or(""), test.as_deref().unwrap_or("")] {
@@ -531,12 +970,27 @@ async fn create_inner(st: Arc<AppState>, peer: SocketAddr, base: String, table: 
         fp.update([0]);
     }
     fp.update(&raw);
+    let idem = idem.map(|k| (k, hex::encode(fp.finalize())));
+    // A retry of a stored submission only replays its ids, so it does not count towards the rate limit: a client
+    // that lost the response to a full batch can confirm it at once.
+    let replay = match &idem {
+        Some((k, fp)) => {
+            let (st, app, k, fp) = (st.clone(), info.app_id.clone(), k.clone(), fp.clone());
+            tokio::task::spawn_blocking(move || is_replay(&st.db.lock().unwrap(), &app, &k, &fp)).await.unwrap_or(false)
+        }
+        None => false,
+    };
+    if !replay {
+        if let Some(secs) = crate::read::window_hit(&st.record_rate, format!("{hash}/{ip}"), records.len() as u32, RECORDS_PER_MIN) {
+            return Ok(too_many(secs, format!("more than {RECORDS_PER_MIN} records per minute from this client")));
+        }
+    }
     let batch = Batch {
         user_hash: user.map(|u| sha256_hex(&format!("{}{}{}", st.salt, info.app_id, u))),
         session_id: session.map(|s| s.chars().take(256).collect()),
         is_test: matches!(test.as_deref(), Some("1" | "true")),
         place: st.geo.lookup(ip),
-        idem: idem.map(|k| (k, hex::encode(fp.finalize()))),
+        idem,
         app_id: info.app_id,
         base_id: base,
         table,
@@ -544,10 +998,8 @@ async fn create_inner(st: Arc<AppState>, peer: SocketAddr, base: String, table: 
         typecast,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
-    if st.tx.try_send(WriteMsg::Records(Box::new(batch), tx)).is_err() {
-        let mut r = AtErr::new(StatusCode::SERVICE_UNAVAILABLE, "SERVER_BUSY", "the server is busy; retry in a few seconds").into_response();
-        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-        return Ok(r);
+    if st.tx.try_send(WriteMsg::Records(Box::new(batch), tx, permit)).is_err() {
+        return Ok(busy());
     }
     let created = rx.await.map_err(|_| AtErr::new(StatusCode::INTERNAL_SERVER_ERROR, "SERVER_ERROR", "the writer stopped; retry"))??;
     let body = if single {
@@ -600,7 +1052,9 @@ async fn list_inner(st: Arc<AppState>, base: String, table: String, h: HeaderMap
     Ok(Json(out).into_response())
 }
 
-/// Keyset paging: every order ends with the record id, and `offset` is "<last record id>.<hash of the sort>".
+/// Keyset paging: every order ends with the record id, and `offset` is "<last record id>.<hash of the sort>". When the
+/// sort is a field, the hash also covers when that record was last changed: if the admin edits it between two pages,
+/// its sort value is no longer where the first page ended, so the offset is refused instead of skipping or repeating.
 fn list_query(c: &Connection, app: &str, base: &str, table: &str, a: ListArgs) -> Result<Value, AtErr> {
     let tid = resolve(c, app, base, table)?.ok_or_else(|| AtErr::new(StatusCode::NOT_FOUND, "NOT_FOUND", "no such table"))?;
     let defs: Vec<FieldDef> = serde_json::from_str(&c.query_row("SELECT fields FROM record_table WHERE id=?", [&tid], |r| r.get::<_, String>(0))?).unwrap_or_default();
@@ -612,19 +1066,19 @@ fn list_query(c: &Connection, app: &str, base: &str, table: &str, a: ListArgs) -
     };
     // A missing value sorts as '', so the order is total and the keyset comparison never meets NULL.
     let key = if path.is_some() { "coalesce(json_extract(fields, ?), '')" } else { "created_at" };
-    let spec = sha256_hex(&format!("{:?}/{}", a.sort, a.desc))[..8].to_string();
+    let spec = |updated: i64| sha256_hex(&format!("{:?}/{}/{}", a.sort, a.desc, if path.is_some() { updated } else { 0 }))[..8].to_string();
     let (cmp, ord) = if a.desc { ("<", "DESC") } else { (">", "ASC") };
     let path_arg = || path.clone().map(Sql::Text);
-    let mut sql = String::from("SELECT id, created_at, fields FROM record WHERE table_id = ?");
+    let mut sql = String::from("SELECT id, created_at, fields, updated_at FROM record WHERE table_id = ?");
     let mut args: Vec<Sql> = vec![Sql::Text(tid.clone())];
     if let Some(off) = &a.offset {
         let gone = || AtErr::invalid("LIST_RECORDS_ITERATOR_NOT_AVAILABLE", "this offset is no longer valid (its record was deleted or the sort changed); list again without offset");
         let (rid, h) = off.split_once('.').ok_or_else(gone)?;
-        if h != spec {
+        let lookup: Vec<Sql> = path_arg().into_iter().chain([Sql::Text(rid.into()), Sql::Text(tid.clone())]).collect();
+        let (at, updated): (Sql, i64) = c.query_row(&format!("SELECT {key}, updated_at FROM record WHERE id = ? AND table_id = ?"), params_from_iter(lookup), |r| Ok((r.get(0)?, r.get(1)?))).optional()?.ok_or_else(gone)?;
+        if h != spec(updated) {
             return Err(gone());
         }
-        let lookup: Vec<Sql> = path_arg().into_iter().chain([Sql::Text(rid.into()), Sql::Text(tid.clone())]).collect();
-        let at: Sql = c.query_row(&format!("SELECT {key} FROM record WHERE id = ? AND table_id = ?"), params_from_iter(lookup), |r| r.get(0)).optional()?.ok_or_else(gone)?;
         sql += &format!(" AND ({key}, id) {cmp} (?, ?)");
         args.extend(path_arg());
         args.extend([at, Sql::Text(rid.into())]);
@@ -633,10 +1087,10 @@ fn list_query(c: &Connection, app: &str, base: &str, table: &str, a: ListArgs) -
     args.extend(path_arg());
     args.push(Sql::Integer(a.page + 1));
     let mut st = c.prepare(&sql)?;
-    let mut rows: Vec<(String, i64, String)> = st.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let mut rows: Vec<(String, i64, String, i64)> = st.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
     let more = rows.len() as i64 > a.page;
     rows.truncate(a.page as usize);
-    let records: Vec<Value> = rows.iter().map(|(id, ts, f)| {
+    let records: Vec<Value> = rows.iter().map(|(id, ts, f, _)| {
         let mut m = parse_map(f);
         if !a.only.is_empty() {
             m.retain(|k, _| a.only.contains(k));
@@ -645,7 +1099,7 @@ fn list_query(c: &Connection, app: &str, base: &str, table: &str, a: ListArgs) -
     }).collect();
     let mut out = json!({ "records": records });
     if let (true, Some(last)) = (more, rows.last()) {
-        out["offset"] = format!("{}.{spec}", last.0).into();
+        out["offset"] = format!("{}.{}", last.0, spec(last.3)).into();
     }
     Ok(out)
 }
@@ -799,5 +1253,190 @@ mod tests {
         }
         let e = list_query(&c, "a", "b", "fb", ListArgs { page: 4, offset: Some("recX.deadbeef".into()), only: vec![], sort: None, desc: false }).unwrap_err();
         assert_eq!(e.kind, "LIST_RECORDS_ITERATOR_NOT_AVAILABLE");
+    }
+    fn tid(c: &Connection, table: &str) -> String {
+        resolve(c, "a", "b", table).unwrap().unwrap()
+    }
+
+    fn counters(c: &Connection, t: &str) -> (i64, i64) {
+        c.query_row("SELECT record_count, bytes FROM record_table WHERE id=?", [t], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    fn real_bytes(c: &Connection, t: &str) -> i64 {
+        c.query_row("SELECT coalesce(sum(length(CAST(fields AS BLOB))), 0) FROM record WHERE table_id=?", [t], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn field_definitions_are_checked_and_apply_to_future_writes() {
+        let mut c = db();
+        let mut b = batch("s", json!([{ "Score": "8" }]));
+        b.typecast = true;
+        apply(&mut c, b).unwrap();
+        let t = tid(&c, "s");
+        let f = |k: &str| FieldDef { name: "Score".into(), kind: k.into(), ..Default::default() };
+        assert!(matches!(put_field(&c, "a", &t, f("color")), Err(AdminErr::Bad(_))));
+        assert!(matches!(put_field(&c, "a", &t, FieldDef { required: true, admin_only: true, ..f("text") }), Err(AdminErr::Bad(_))));
+        assert!(matches!(put_field(&c, "x", &t, f("number")), Err(AdminErr::NotFound)), "another app's table");
+        let d = put_field(&c, "a", &t, FieldDef { options: Some(vec!["dropped".into()]), max_len: Some(5), ..f("number") }).unwrap();
+        assert_eq!(d, vec![f("number")], "options that do not apply to the type are dropped");
+        assert_eq!(apply(&mut c, batch("s", json!([{ "Score": "9" }]))).unwrap_err().kind, "INVALID_VALUE_FOR_COLUMN");
+        apply(&mut c, batch("s", json!([{ "Score": 6 }]))).unwrap();
+        let s = summary(&c, "a", &t, false).unwrap();
+        assert_eq!(s["fields"][0]["avg"], json!(7.0), "the old \"8\" counts as a number: {s}");
+    }
+
+    #[test]
+    fn deleting_a_field_removes_its_values_and_recounts() {
+        let mut c = db();
+        apply(&mut c, batch("fb", json!([{ "Keep": "a", "Junk": "xxxxxxxx" }, { "Junk": "y" }]))).unwrap();
+        let t = tid(&c, "fb");
+        delete_field(&c, "a", &t, "Junk").unwrap();
+        assert_eq!(defs(&c, "fb").len(), 1);
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM record WHERE fields LIKE '%Junk%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(counters(&c, &t), (2, real_bytes(&c, &t)));
+        assert!(matches!(delete_field(&c, "a", &t, "Junk"), Err(AdminErr::NotFound)));
+    }
+
+    #[test]
+    fn the_admin_edits_only_admin_only_fields_and_it_counts_towards_the_quota() {
+        let mut c = db();
+        let rec = apply(&mut c, batch("fb", json!([{ "Comment": "hi" }]))).unwrap().remove(0);
+        let t = tid(&c, "fb");
+        put_field(&c, "a", &t, FieldDef { name: "Status".into(), kind: "single_select".into(), admin_only: true, options: Some(vec!["new".into(), "done".into()]), ..Default::default() }).unwrap();
+        c.execute("UPDATE app SET record_limit = 1, record_bytes_limit = 1", []).unwrap();
+        let edit = |m: Value| edit_record(&c, "a", &t, &rec.id, m.as_object().unwrap().clone());
+        assert!(matches!(edit(json!({ "Comment": "changed" })), Err(AdminErr::Bad(_))), "client data stays as sent");
+        assert!(matches!(edit(json!({ "Status": "lost" })), Err(AdminErr::Bad(_))));
+        assert_eq!(Value::Object(edit(json!({ "Status": "done" })).unwrap()), json!({ "Comment": "hi", "Status": "done" }));
+        assert_eq!(counters(&c, &t).1, real_bytes(&c, &t), "never refused over quota, but counted");
+        edit(json!({ "Status": "" })).unwrap();
+        assert_eq!(counters(&c, &t).1, real_bytes(&c, &t));
+        assert!(matches!(edit_record(&c, "a", &t, "recNope", Map::new()), Err(AdminErr::NotFound)));
+    }
+
+    #[test]
+    fn names_and_merging() {
+        let mut c = db();
+        apply(&mut c, batch("Ratings", json!([{ "Rating": 4, "A": "x" }]))).unwrap();
+        apply(&mut c, batch("tblMIGRATED00000", json!([{ "Rating": "5", "B": true }, { "B": true }]))).unwrap();
+        let (into, from) = (tid(&c, "Ratings"), tid(&c, "tblMIGRATED00000"));
+        assert!(matches!(add_name(&c, "a", &into, "b", "tblMIGRATED00000"), Err(AdminErr::Bad(_))), "taken by the other table");
+        assert!(matches!(remove_name(&c, "a", &into, "b", "Ratings"), Err(AdminErr::Bad(_))), "the last name stays");
+        merge(&c, "a", &into, &from).unwrap();
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM record_table", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(tid(&c, "tblMIGRATED00000"), into, "the names follow the records");
+        let kinds: Vec<(String, String)> = defs(&c, "Ratings").into_iter().map(|f| (f.name, f.kind)).collect();
+        assert_eq!(kinds, [("Rating", "number"), ("A", "text"), ("B", "checkbox")].map(|(a, b)| (a.to_string(), b.to_string())), "the target's definitions win");
+        assert_eq!(counters(&c, &into), (3, real_bytes(&c, &into)));
+        add_name(&c, "a", &into, "b2", "Feedback").unwrap();
+        apply(&mut c, { let mut b = batch("Feedback", json!([{ "Rating": 1 }])); b.base_id = "b2".into(); b }).unwrap();
+        assert_eq!(counters(&c, &into).0, 4, "a write through the new name lands in the same table");
+        remove_name(&c, "a", &into, "b2", "Feedback").unwrap();
+        delete_table(&c, "a", &into).unwrap();
+        assert_eq!(c.query_row("SELECT (SELECT COUNT(*) FROM record) + (SELECT COUNT(*) FROM record_table_name)", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn retention_purges_old_records_and_recounts() {
+        let mut c = db();
+        apply(&mut c, batch("fb", json!([{ "n": 1 }, { "n": 2 }]))).unwrap();
+        let t = tid(&c, "fb");
+        c.execute("UPDATE record SET created_at = created_at - 10 * 86400000 WHERE fields = '{\"n\":1}'", []).unwrap();
+        assert_eq!(purge(&c).unwrap(), 0, "kept forever by default");
+        c.execute("UPDATE record_table SET retention_days = 7", []).unwrap();
+        assert_eq!(purge(&c).unwrap(), 1);
+        assert_eq!(counters(&c, &t), (1, real_bytes(&c, &t)));
+    }
+
+    #[test]
+    fn an_offset_is_refused_once_its_boundary_record_is_edited() {
+        let mut c = db();
+        apply(&mut c, batch("fb", json!([{ "n": 1 }, { "n": 2 }, { "n": 3 }, { "n": 4 }]))).unwrap();
+        let t = tid(&c, "fb");
+        put_field(&c, "a", &t, FieldDef { name: "Status".into(), kind: "text".into(), admin_only: true, ..Default::default() }).unwrap();
+        let ids: Vec<String> = c.prepare("SELECT id FROM record ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        for (id, s) in ids.iter().zip(["a", "b", "c", "d"]) {
+            edit_record(&c, "a", &t, id, json!({ "Status": s }).as_object().unwrap().clone()).unwrap();
+        }
+        let list = |offset: Option<String>| list_query(&c, "a", "b", "fb", ListArgs { page: 2, offset, only: vec![], sort: Some("Status".into()), desc: false });
+        let off = list(None).unwrap()["offset"].as_str().unwrap().to_string();
+        edit_record(&c, "a", &t, &ids[3], json!({ "Status": "e" }).as_object().unwrap().clone()).unwrap();
+        assert_eq!(list(Some(off.clone())).unwrap()["records"].as_array().unwrap().len(), 2, "an edit elsewhere keeps the offset");
+        edit_record(&c, "a", &t, &ids[1], json!({ "Status": "z" }).as_object().unwrap().clone()).unwrap();
+        assert_eq!(list(Some(off)).unwrap_err().kind, "LIST_RECORDS_ITERATOR_NOT_AVAILABLE", "the boundary moved, so the next page would skip or repeat");
+    }
+
+    #[test]
+    fn rating_summary_and_csv() {
+        let mut c = db();
+        apply(&mut c, batch("nps", json!([{ "Score": 10, "Note": "=HYPERLINK(\"x\")" }, { "Score": 9 }, { "Score": 3, "Note": "a, b" }, { "Score": -1 }]))).unwrap();
+        let t = tid(&c, "nps");
+        put_field(&c, "a", &t, FieldDef { name: "Score".into(), kind: "rating".into(), min: Some(0.0), max: Some(10.0), ..Default::default() }).unwrap();
+        let s = summary(&c, "a", &t, false).unwrap();
+        let score = &s["fields"][0];
+        assert_eq!(score["dist"].as_array().unwrap().len(), 11);
+        assert_eq!(score["nps"], json!(33.0), "2 promoters and 1 detractor of 3; -1 is outside the scale: {score}");
+        assert_eq!(s["fields"][1]["latest"].as_array().unwrap().len(), 2, "distinct notes stay a list");
+        apply(&mut c, batch("p", json!([{ "Platform": "iOS" }, { "Platform": "iOS" }, { "Platform": "Android" }, { "Platform": "iOS" }]))).unwrap();
+        let p = summary(&c, "a", &tid(&c, "p"), false).unwrap();
+        assert_eq!(p["fields"][0]["top"], json!([{ "v": "iOS", "n": 3 }, { "v": "Android", "n": 1 }]), "repeated short text becomes shares: {p}");
+        let csv = { let mut csv = String::new(); export_csv(&c, "a", &t, false, |chunk| { csv += &chunk; true }).unwrap(); csv };
+        assert!(csv.starts_with("\u{feff}id,createdTime,Score,Note,country,city\r\n"), "{csv}");
+        assert!(csv.contains(",10,\"'=HYPERLINK(\"\"x\"\")\",,"), "{csv}");
+        assert!(csv.contains(",-1,,,"), "numbers are not defused: {csv}");
+        assert!(csv.contains(",3,\"a, b\",,"), "{csv}");
+        // Text with more than 20 distinct values stays a list of the latest entries.
+        apply(&mut c, batch("v", Value::Array((0..30).map(|i| json!({ "Name": format!("n{i}") })).chain((0..30).map(|_| json!({ "Name": "same" }))).collect()))).unwrap();
+        let v = summary(&c, "a", &tid(&c, "v"), false).unwrap();
+        assert!(v["fields"][0].get("top").is_none() && v["fields"][0]["latest"].as_array().unwrap().len() == 5, "{v}");
+    }
+    #[test]
+    fn a_large_export_arrives_in_chunks() {
+        let mut c = db();
+        apply(&mut c, batch("big", Value::Array((0..3000).map(|i| json!({ "Note": format!("{i:0>40}") })).collect()))).unwrap();
+        let mut chunks = Vec::new();
+        export_csv(&c, "a", &tid(&c, "big"), false, |chunk| { chunks.push(chunk); true }).unwrap();
+        assert!(chunks.len() > 1 && chunks.concat().matches("\r\n").count() == 3001, "{} chunks", chunks.len());
+        let mut n = 0;
+        export_csv(&c, "a", &tid(&c, "big"), false, |_| { n += 1; false }).unwrap();
+        assert_eq!(n, 1, "a cancelled download stops reading");
+    }
+    #[test]
+    fn a_retry_after_its_records_are_gone_is_stored_again() {
+        let mut c = db();
+        let with = |table: &str| { let mut b = batch(table, json!([{ "n": 1 }, { "n": 2 }])); b.idem = Some(("k".into(), "fp".into())); b };
+        let first = apply(&mut c, with("fb")).unwrap();
+        delete_table(&c, "a", &tid(&c, "fb")).unwrap();
+        let again = apply(&mut c, with("fb")).unwrap();
+        assert_eq!(again.len(), 2, "never a 200 with nothing in it");
+        assert_ne!(first[0].id, again[0].id);
+        assert_eq!(apply(&mut c, with("fb")).unwrap()[0].id, again[0].id, "the new records replay from now on");
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM record", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn dates_are_real_calendar_days() {
+        for ok in ["2024-02-29", "2026-04-30", "2026-12-31", "2026-11-24T08:00:00Z", "2026-11-24T08:00:00.123+08:00"] {
+            assert!(is_date(ok), "{ok}");
+        }
+        for bad in ["2023-02-29", "2024-02-30", "2026-04-31", "2026-13-01", "2026-00-10", "2026-1-01", "26-11-24", "2026-11-24T25:00:00Z"] {
+            assert!(!is_date(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn field_names_that_cannot_be_sorted_are_refused_everywhere() {
+        let mut c = db();
+        for name in ["a\"b", "a\\b", "a\nb", " "] {
+            let mut rec = Map::new();
+            rec.insert(name.into(), json!(1));
+            assert_eq!(apply(&mut c, batch("fb", Value::Array(vec![Value::Object(rec)]))).unwrap_err().kind, "INVALID_REQUEST_UNKNOWN", "{name:?}");
+        }
+        apply(&mut c, batch("fb", json!([{ "Ok name: 评分 (1-5)": 3 }]))).unwrap();
+        let t = tid(&c, "fb");
+        assert!(matches!(put_field(&c, "a", &t, FieldDef { name: "x\"y".into(), kind: "text".into(), ..Default::default() }), Err(AdminErr::Bad(_))));
+        let page = list_query(&c, "a", "b", "fb", ListArgs { page: 10, offset: None, only: vec![], sort: Some("Ok name: 评分 (1-5)".into()), desc: true }).unwrap();
+        assert_eq!(page["records"].as_array().unwrap().len(), 1, "every name that can be created can be sorted by");
     }
 }

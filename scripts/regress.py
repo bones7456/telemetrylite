@@ -26,14 +26,16 @@ if args.spawn:
     db_path = os.path.join(tmp.name, "t.db")
     env = {**os.environ, "TL_LISTEN": f"127.0.0.1:{port}", "TL_DB_PATH": db_path, "TL_ADMIN_PASSWORD": args.password, "TL_LANG": "en"}
     if args.geoip_db: env["TL_GEOIP_DB"] = args.geoip_db
-    proc = subprocess.Popen([os.path.abspath(args.spawn)], env=env, cwd=tmp.name, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     base = f"http://127.0.0.1:{port}"
-    for _ in range(100):
-        try:
-            if urllib.request.urlopen(base + "/", timeout=1).status == 200: break
-        except Exception: time.sleep(0.1)
-    else:
+    def start():
+        global proc
+        proc = subprocess.Popen([os.path.abspath(args.spawn)], env=env, cwd=tmp.name, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                if urllib.request.urlopen(base + "/", timeout=1).status == 200: return
+            except Exception: time.sleep(0.1)
         proc.kill(); sys.exit("server did not start: " + proc.stderr.read().decode(errors="replace"))
+    start()
     GEO = bool(args.geoip_db); NGINX = False
 else:
     base, GEO, NGINX = args.base, args.geo, args.nginx
@@ -67,7 +69,7 @@ def run():
     check("the page footer shows the running version (placeholder replaced)", m is not None and b"__VERSION__" not in b)
     if args.spawn:
         out = subprocess.run([os.path.abspath(args.spawn), "--version"], capture_output=True, text=True).stdout.strip()
-        check("--version prints the version", out == f"telemetrylite {m.group(1).decode()}" if m else False, out)
+        check("--version prints the version and the schema", out.startswith(f"telemetrylite {m.group(1).decode()}\nschema ") if m else False, out)
     if args.expect_version:
         check(f"the reported version is {args.expect_version}", m is not None and m.group(1).decode() == args.expect_version, m.group(1).decode() if m else "none")
     check("UI contains the AI prompt, refresh and analytics pages", b"agentPrompt" in b and b"autoRefresh" in b and b"retentionTitle" in b)
@@ -447,10 +449,82 @@ def run():
     req("PATCH", f"/api/apps/{app}", {"record_limit": used + 1})
     check("quota: the last record that fits is 200", at("POST", "/v0/appBase1/Ratings", {"fields": {"Sound": "fits"}})[0] == 200)
     s, j, _, _ = at("POST", "/v0/appBase1/Ratings", {"fields": {"Sound": "too many"}}); check("quota: beyond the record limit -> 422 RECORD_LIMIT_REACHED", s == 422 and j["error"]["type"] == "RECORD_LIMIT_REACHED", str(j))
+    if proc:   # the same binary and database, started again: the settings are read back, not reset
+        proc.terminate(); proc.wait(timeout=10); start()
+        req("POST", "/api/login", {"password": pw}); a = req("GET", f"/api/apps/{app}")[1]
+        check("after a restart the record limit and automatic creation (off) are kept", a["record_limit"] == used + 1 and not a["auto_create_tables"], str(a))
+        s, j, _, _ = at("POST", "/v0/appBase1/AfterRestart", {"fields": {"a": 1}}); check("after a restart a new table is still refused -> 404", s == 404 and j["error"]["type"] == "NOT_FOUND", str(j))
+        s, j, _, _ = at("POST", "/v0/appBase1/Ratings", {"fields": {"Sound": "still too many"}}); check("after a restart the quota still applies -> 422", s == 422 and j["error"]["type"] == "RECORD_LIMIT_REACHED", str(j))
+    big = json.dumps({"fields": {"Sound": "x" * (3 << 20)}}).encode()
+    s, j, _, r = at("POST", "/v0/appBase1/Ratings", extra={"content-type": "application/json"}, raw=big)
+    check("a body over 2 MB -> 413 in Airtable's error shape, with CORS", s == 413 and j and j["error"]["type"] == "INVALID_REQUEST_UNKNOWN" and r.getheader("access-control-allow-origin") == "*", f"{s} {j}")
+    s, j, _, r = at("POST", "/v0/appBase1/Ratings", extra={"content-type": "application/json", "content-encoding": "gzip"}, raw=gzip.compress(b" " * (9 << 20)))
+    check("a gzip body that inflates past 8 MB -> 422 in Airtable's error shape, with CORS", s == 422 and j and "type" in j["error"] and r.getheader("access-control-allow-origin") == "*", f"{s} {j}")
     req("PATCH", f"/api/apps/{app}", {"record_limit": 100000, "auto_create_tables": True})
-    s, _, _, _ = at("POST", "/v0/appBase1/Burst", {"records": [{"fields": {"n": i}} for i in range(100)]}, wk3)
+    burst = {"records": [{"fields": {"n": i}} for i in range(100)]}
+    s, j1, _, _ = at("POST", "/v0/appBase1/Burst", burst, wk3, {"Idempotency-Key": "burst-1"})
+    s1, j2, _, _ = at("POST", "/v0/appBase1/Burst", burst, wk3, {"Idempotency-Key": "burst-1"})
+    check("rate limit: retrying a stored full batch with its Idempotency-Key is not limited and returns the same ids", s == 200 and s1 == 200 and [x["id"] for x in j1["records"]] == [x["id"] for x in j2["records"]], f"{s} {s1}")
     s2, j, _, r = at("POST", "/v0/appBase1/Burst", {"records": [{"fields": {"n": i}} for i in range(21)]}, wk3)
     check("rate limit: a full batch of 100 passes, then 120 records per minute -> 429 RATE_LIMIT_REACHED with Retry-After", s == 200 and s2 == 429 and j["error"]["type"] == "RATE_LIMIT_REACHED" and int(r.getheader("retry-after")) >= 1, f"{s} {s2}")
+    print("== records M2: fields, admin edits, names, merging, summaries, export")
+    wk4 = req("POST", f"/api/apps/{app}/keys", {"label": "m2"})[1]["key"]
+    T = lambda: {x["names"][0]["name"]: x for x in req("GET", f"/api/apps/{app}/tables")[1]["tables"]}
+    at("POST", "/v0/m2/Survey", {"typecast": True, "records": [{"fields": {"Score": "8", "Comment": "=1+1"}}, {"fields": {"Score": "10", "Comment": "great, thanks"}}]}, wk4)
+    sv = T()["Survey"]; sb = f"/api/apps/{app}/tables/{sv['id']}"
+    check("a typecast survey stores \"8\" as text first", next(f for f in sv["fields"] if f["name"] == "Score")["type"] == "text")
+    s, j, _, _ = req("PUT", f"{sb}/fields", {"name": "Score", "type": "rating", "min": 0, "max": 10})
+    check("admin changes a field's type (text -> rating 0-10)", s == 200 and {"name": "Score", "type": "rating", "min": 0.0, "max": 10.0} in j["fields"], str(j))
+    s, j, _, _ = at("POST", "/v0/m2/Survey", {"fields": {"Score": "9"}}, wk4); check("the new type applies to new writes (\"9\" without typecast -> 422)", s == 422 and j["error"]["type"] == "INVALID_VALUE_FOR_COLUMN", str(j))
+    s, j, _, _ = at("POST", "/v0/m2/Survey", {"fields": {"Score": 11}}, wk4); check("the new range applies (11 on 0-10 -> 422)", s == 422, str(j))
+    check("a valid rating is 200", at("POST", "/v0/m2/Survey", {"fields": {"Score": 3, "Comment": "meh"}}, wk4)[0] == 200)
+    s, j, _, _ = req("PUT", f"{sb}/fields", {"name": "Status", "type": "single_select", "admin_only": True, "options": ["new", "done"]})
+    check("admin adds an admin-only field", s == 200 and any(f["name"] == "Status" and f["admin_only"] for f in j["fields"]), str(j))
+    s, j, _, _ = req("PUT", f"{sb}/fields", {"name": "Status", "type": "text", "admin_only": True, "required": True})
+    check("required + admin-only is refused with a message (400)", s == 400 and "required" in j["error"], str(j))
+    check("an unknown field type is refused (400)", req("PUT", f"{sb}/fields", {"name": "X", "type": "color"})[0] == 400)
+    s, j, _, _ = at("POST", "/v0/m2/Survey", {"fields": {"Score": 5, "Status": "done"}}, wk4); check("a client cannot write an admin-only field (422)", s == 422 and "admin" in j["error"]["message"], str(j))
+    recs = req("GET", f"{sb}/records?test=0")[1]; r0 = recs[0]
+    s, j, _, _ = req("PATCH", f"{sb}/records/{r0['id']}", {"fields": {"Status": "done"}})
+    check("admin sets an admin-only field on a record", s == 200 and j["fields"]["Status"] == "done" and j["fields"].get("Score") == r0["fields"].get("Score"), str(j))
+    check("admin cannot edit what the client sent (400)", req("PATCH", f"{sb}/records/{r0['id']}", {"fields": {"Comment": "edited"}})[0] == 400)
+    check("an option the field does not have is refused (400)", req("PATCH", f"{sb}/records/{r0['id']}", {"fields": {"Status": "lost"}})[0] == 400)
+    s, j, _, _ = at("GET", "/v0/m2/Survey", k=rk)
+    check("the admin's value shows in the /v0 list", s == 200 and any(x["fields"].get("Status") == "done" for x in j["records"]), str(j))
+    s, j, _, _ = req("GET", f"{sb}/summary?test=0")
+    sc = next(f for f in j["fields"] if f["name"] == "Score"); st_ = next(f for f in j["fields"] if f["name"] == "Status")
+    check("summary: the rating's average counts the old text values, NPS on 0-10, distribution 0..10", j["records"] == 3 and abs(sc["avg"] - 7) < 1e-9 and sc["nps"] == 0 and len(sc["dist"]) == 11, str(sc))
+    check("summary: shares of an admin-only select", st_["top"] == [{"v": "done", "n": 1}] and st_["total"] == 3, str(st_))
+    s, _, b, r = req("GET", f"{sb}/export?test=0"); text = b.decode("utf-8")
+    check("CSV export: text/csv attachment with a BOM and a header row", s == 200 and r.getheader("content-type").startswith("text/csv") and "attachment" in r.getheader("content-disposition") and text.startswith("﻿id,createdTime,Score,Comment,Status,"), text[:80])
+    check("CSV export: a formula from a client is defused, commas quoted", "'=1+1" in text and '"great, thanks"' in text and len(text.strip().split("\r\n")) == 4, text)
+    check("CSV export needs a session", (lambda sv_: (cookie.update(v=None), req("GET", f"{sb}/export")[0], cookie.update(v=sv_))[1])(cookie["v"]) == 401)
+    check("add a second name (an Airtable table id)", req("POST", f"{sb}/names", {"base_id": "m2", "name": "tblSurveyAlias00"})[0] == 200)
+    check("a write through the new name lands in the same table", at("POST", "/v0/m2/tblSurveyAlias00", {"fields": {"Score": 9}}, wk4)[0] == 200 and T()["Survey"]["record_count"] == 4)
+    s, j, _, _ = req("POST", f"{sb}/names", {"base_id": "m2", "name": "tblSurveyAlias00"}); check("a name that is taken is refused with a message", s == 400 and j["error"], str(j))
+    at("POST", "/v0/m2/Survey2", {"fields": {"Score": 1, "Extra": "x"}}, wk4)
+    s2 = T()["Survey2"]
+    check("merge another table into this one", req("POST", f"{sb}/merge", {"from": s2["id"]})[0] == 200)
+    tl = T(); sv = tl["Survey"]
+    check("after merging: one table, its records and names moved, fields added", "Survey2" not in tl and sv["record_count"] == 5 and {"m2/Survey2", "m2/tblSurveyAlias00"} <= {f"{n['base_id']}/{n['name']}" for n in sv["names"]} and any(f["name"] == "Extra" for f in sv["fields"]), str(sv))
+    check("the merged table's old name now writes here", at("POST", "/v0/m2/Survey2", {"fields": {"Score": 2}}, wk4)[0] == 200 and T()["Survey"]["record_count"] == 6)
+    check("remove a name", req("DELETE", f"{sb}/names?base_id=m2&name=Survey2")[0] == 200 and at("GET", "/v0/m2/Survey2", k=rk)[0] == 404)
+    check("delete a field: its values are gone from every record", req("DELETE", f"{sb}/fields?name=Comment")[0] == 200 and not any("Comment" in x["fields"] for x in req("GET", f"{sb}/records?test=0")[1]))
+    if db_path:
+        with sqlite3.connect(db_path) as dbc:
+            real = dbc.execute("SELECT COUNT(*), coalesce(sum(length(CAST(fields AS BLOB))), 0) FROM record WHERE table_id=?", (sv["id"],)).fetchone()
+        tv = T()["Survey"]; check("counters match the records after edits, merging and field deletion", (tv["record_count"], tv["bytes"]) == real, f"{tv['record_count']},{tv['bytes']} vs {real}")
+    check("set record retention", req("PATCH", sb, {"retention_days": 30})[0] == 200 and T()["Survey"]["retention_days"] == 30)
+    check("retention 0 keeps records forever", req("PATCH", sb, {"retention_days": 0})[0] == 200 and T()["Survey"]["retention_days"] is None)
+    other2 = req("POST", "/api/apps", {"name": "Records m2 other"})[1]["id"]
+    check("another app's admin routes cannot reach this table (404)", req("PUT", f"/api/apps/{other2}/tables/{sv['id']}/fields", {"name": "x", "type": "text"})[0] == 404 and req("DELETE", f"/api/apps/{other2}/tables/{sv['id']}")[0] == 404)
+    req("DELETE", f"/api/apps/{other2}")
+    idem = {"Idempotency-Key": "m2-before-delete"}
+    s, first, _, _ = at("POST", "/v0/m2/Survey", {"fields": {"Score": 4}}, wk4, idem)
+    before = req("GET", f"/api/apps/{app}/tables")[1]["usage"]["records"]
+    check("delete a table: its records leave the quota and /v0 answers 404", s == 200 and req("DELETE", sb)[0] == 200 and at("GET", "/v0/m2/Survey", k=rk)[0] == 404 and req("GET", f"/api/apps/{app}/tables")[1]["usage"]["records"] == before - 7)
+    s, j, _, _ = at("POST", "/v0/m2/Survey", {"fields": {"Score": 4}}, wk4, idem)
+    check("an idempotent retry after its table was deleted stores the record again (never an empty 200)", s == 200 and j and j["id"] != first["id"] and j["fields"] == {"Score": 4}, str(j))
     other = req("POST", "/api/apps", {"name": "Records other"})[1]["id"]; ork = req("POST", f"/api/apps/{other}/keys", {"label": "r", "kind": "read"})[1]["key"]
     check("another app's read key cannot see these tables (404)", at("GET", "/v0/appBase1/Ratings", k=ork)[0] == 404)
     req("DELETE", f"/api/apps/{other}")

@@ -59,7 +59,7 @@ sh install.sh --domain telemetry.example.com --email me@example.com   # --email 
 | 权限 | root 直接执行;否则用 `sudo`;两者都没有则退出 |
 | 下载工具 | `curl` 或 `wget`;下载后用 Release 里的 `SHA256SUMS` 校验,不通过即中止 |
 | systemd | 有:创建专用用户与服务并开机自启;没有:只装二进制,并给出手动启动命令 |
-| 已安装? | 是则走**更新**:先把已安装的二进制与发布版比较,已是最新就什么都不做;否则替换二进制(旧的备份为 `telemetrylite.prev`)并重启服务,新版本起不来时**自动回滚**。保留你的 service 文件与配置;没有 systemd 的机器会提示你自己重启进程 |
+| 已安装? | 是则走**更新**:先把已安装的二进制与发布版比较,已是最新就什么都不做;否则替换二进制(旧的备份为 `telemetrylite.prev`)并重启服务,新版本起不来时**自动回滚**(这次升级会迁移数据库时,连同数据库一起恢复)。保留你的 service 文件与配置;没有 systemd 的机器会提示你自己重启进程 |
 | 端口占用 | 默认 8888 被占用时退出并提示 `--port` |
 | 反向代理 | 指定 `--domain` 时:有 nginx → 自动配置(含登录限速)并用 certbot 申请 HTTPS;有 Caddy → 只打印配置片段,不改你的 Caddyfile;都没有 → 提示安装命令,不擅自装包 |
 

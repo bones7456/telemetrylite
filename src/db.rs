@@ -38,7 +38,7 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
 /// Version 1 is the schema of every release up to 0.1.8; version 2 adds `api_key.kind` ('write' or 'read'); version 3 adds
 /// tables and records (DESIGN.md §10). To change the schema, bump this and append a
 /// step to `MIGRATIONS` (step N upgrades version N to N+1); existing databases are migrated on start.
-const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 3;
 const MIGRATIONS: &[&str] = &["ALTER TABLE api_key ADD COLUMN kind TEXT NOT NULL DEFAULT 'write'", RECORDS_V3];
 
 const RECORDS_V3: &str = "
@@ -134,7 +134,8 @@ pub struct Signal {
 /// What the writer thread is asked to do. Signals are fire-and-forget; records are answered once committed.
 pub enum WriteMsg {
     Signals(Vec<Signal>),
-    Records(Box<crate::records::Batch>, tokio::sync::oneshot::Sender<crate::records::Outcome>),
+    /// The permit holds the request's share of `AppState::record_budget` until the writer is done with it.
+    Records(Box<crate::records::Batch>, tokio::sync::oneshot::Sender<crate::records::Outcome>, tokio::sync::OwnedSemaphorePermit),
 }
 
 /// 单线程批量写入:队列里有多少就合并成一个事务,空闲时延迟最低,繁忙时自然批量。
@@ -149,7 +150,7 @@ pub fn spawn_writer(path: String) -> (mpsc::Sender<WriteMsg>, JoinHandle<()>) {
             while let Some(msg) = next.take() {
                 match msg {
                     WriteMsg::Signals(mut s) => batch.append(&mut s),
-                    WriteMsg::Records(b, reply) => {
+                    WriteMsg::Records(b, reply, _permit) => {
                         flush(&mut conn, &mut batch);
                         let _ = reply.send(crate::records::apply(&mut conn, *b));
                     }
@@ -206,8 +207,9 @@ pub fn purge_expired(conn: &Connection) -> rusqlite::Result<usize> {
         total += n;
         if n < 10000 {break;}
     }
-    // Idempotency-Key entries are only kept for 24 hours (DESIGN.md §10.4).
+    // Idempotency-Key entries are only kept for 24 hours (DESIGN.md §10.4); records by their table's retention.
     conn.execute("DELETE FROM record_request WHERE created_at < ?", [now_ms() - 86_400_000])?;
+    total += crate::records::purge(conn)?;
     Ok(total)
 }
 

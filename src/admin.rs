@@ -1,6 +1,6 @@
 //! 管理端 JSON API(/api/*):登录会话、App 与写入 key 管理、统计查询。
 
-use crate::{AppState, KeyInfo, db::now_ms, ingest::sha256_hex};
+use crate::{AppState, KeyInfo, db::now_ms, ingest::sha256_hex, records};
 use argon2::{Argon2, password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash}};
 use axum::{
     Json, Router,
@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, ToSql, types::ValueRef};
@@ -99,8 +99,14 @@ pub fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/apps/{id}/errors", get(errors))
         .route("/api/apps/{id}/events", get(events))
         .route("/api/apps/{id}/tables", get(tables_list))
-        .route("/api/apps/{id}/tables/{tid}", patch(table_update))
+        .route("/api/apps/{id}/tables/{tid}", patch(table_update).delete(table_delete))
         .route("/api/apps/{id}/tables/{tid}/records", get(table_records))
+        .route("/api/apps/{id}/tables/{tid}/records/{rid}", patch(record_edit))
+        .route("/api/apps/{id}/tables/{tid}/fields", put(field_put).delete(field_delete))
+        .route("/api/apps/{id}/tables/{tid}/names", post(name_add).delete(name_remove))
+        .route("/api/apps/{id}/tables/{tid}/merge", post(table_merge))
+        .route("/api/apps/{id}/tables/{tid}/summary", get(table_summary))
+        .route("/api/apps/{id}/tables/{tid}/export", get(table_export))
         .layer(middleware::from_fn_with_state(st, require_auth));
     Router::new().route("/api/login", post(login)).route("/api/logout", post(logout)).merge(authed)
 }
@@ -442,7 +448,7 @@ fn json_cols(mut rows: Vec<Value>, cols: &[&str]) -> Vec<Value> {
 async fn tables_list(State(st): S, Path(id): Path<String>) -> R {
     let (tables, usage) = with_db(&st, move |c| {
         let tables = q(c,
-            "SELECT t.id, t.title, t.mode, t.fields, t.record_count, t.bytes, t.created_at,
+            "SELECT t.id, t.title, t.mode, t.fields, t.record_count, t.bytes, t.retention_days, t.created_at,
                (SELECT max(created_at) FROM record WHERE table_id = t.id) AS last_ts,
                (SELECT json_group_array(json_object('base_id', base_id, 'name', name)) FROM record_table_name WHERE table_id = t.id) AS names
              FROM record_table t WHERE t.app_id = ? ORDER BY t.created_at", &[&id])?;
@@ -462,10 +468,13 @@ struct TableBody {
     title: Option<String>,
     /// "open" or "strict" (locking keeps the current fields)
     mode: Option<String>,
+    /// days to keep records; 0 = forever
+    retention_days: Option<i64>,
 }
 
 async fn table_update(State(st): S, Path((id, tid)): Path<(String, String)>, Json(b): Json<TableBody>) -> R {
-    if b.mode.as_deref().is_some_and(|m| m != "open" && m != "strict") || b.title.as_ref().is_some_and(|t| t.chars().count() > 100) {
+    if b.mode.as_deref().is_some_and(|m| m != "open" && m != "strict") || b.title.as_ref().is_some_and(|t| t.chars().count() > 100)
+        || b.retention_days.is_some_and(|d| !(0..=36500).contains(&d)) {
         return Err(E(StatusCode::BAD_REQUEST));
     }
     let n = with_db(&st, move |c| {
@@ -476,6 +485,9 @@ async fn table_update(State(st): S, Path((id, tid)): Path<(String, String)>, Jso
         if let Some(t) = &b.title {
             let t = t.trim();
             n += c.execute("UPDATE record_table SET title=? WHERE id=? AND app_id=?", rusqlite::params![(!t.is_empty()).then_some(t), tid, id])?;
+        }
+        if let Some(d) = b.retention_days {
+            n += c.execute("UPDATE record_table SET retention_days=? WHERE id=? AND app_id=?", rusqlite::params![(d > 0).then_some(d), tid, id])?;
         }
         Ok(n)
     }).await?;
@@ -495,4 +507,117 @@ async fn table_records(State(st): S, Path((id, tid)): Path<(String, String)>, Qu
         }
     }).await?;
     Ok(Json(Value::Array(json_cols(rows, &["fields"]))))
+}
+
+/// Admin record operations answer validation errors with `400 {"error": "<message>"}`, which the UI shows as is.
+type RR = Result<Json<Value>, Response>;
+
+async fn records_op<T: Send + 'static>(st: &Arc<AppState>, f: impl FnOnce(&Connection) -> records::AdminResult<T> + Send + 'static) -> Result<T, Response> {
+    let st = st.clone();
+    let r = tokio::task::spawn_blocking(move || f(&st.db.lock().unwrap())).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    r.map_err(admin_err)
+}
+
+fn admin_err(e: records::AdminErr) -> Response {
+    match e {
+        records::AdminErr::NotFound => StatusCode::NOT_FOUND.into_response(),
+        records::AdminErr::Bad(m) => (StatusCode::BAD_REQUEST, Json(json!({ "error": m }))).into_response(),
+        records::AdminErr::Db(e) => E::from(e).into_response(),
+    }
+}
+
+/// Reads that walk a whole table (summaries, exports) get their own connection, so they never hold the shared
+/// admin connection; WAL lets them run alongside the writer.
+async fn records_read<T: Send + 'static>(st: &Arc<AppState>, f: impl FnOnce(&Connection) -> records::AdminResult<T> + Send + 'static) -> Result<T, Response> {
+    let path = st.db_path.clone();
+    let r = tokio::task::spawn_blocking(move || f(&crate::db::open(&path)?)).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    r.map_err(admin_err)
+}
+
+async fn table_delete(State(st): S, Path((id, tid)): Path<(String, String)>) -> RR {
+    records_op(&st, move |c| records::delete_table(c, &id, &tid)).await?;
+    Ok(Json(json!({})))
+}
+
+async fn field_put(State(st): S, Path((id, tid)): Path<(String, String)>, Json(f): Json<records::FieldDef>) -> RR {
+    let fields = records_op(&st, move |c| records::put_field(c, &id, &tid, f)).await?;
+    Ok(Json(json!({ "fields": fields })))
+}
+
+async fn field_delete(State(st): S, Path((id, tid)): Path<(String, String)>, Query(p): Query<HashMap<String, String>>) -> RR {
+    let name = p.get("name").cloned().ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+    records_op(&st, move |c| records::delete_field(c, &id, &tid, &name)).await?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct RecordBody {
+    fields: Map<String, Value>,
+}
+
+async fn record_edit(State(st): S, Path((id, tid, rid)): Path<(String, String, String)>, Json(b): Json<RecordBody>) -> RR {
+    let fields = records_op(&st, move |c| records::edit_record(c, &id, &tid, &rid, b.fields)).await?;
+    Ok(Json(json!({ "fields": fields })))
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    base_id: String,
+    name: String,
+}
+
+async fn name_add(State(st): S, Path((id, tid)): Path<(String, String)>, Json(b): Json<NameBody>) -> RR {
+    records_op(&st, move |c| records::add_name(c, &id, &tid, &b.base_id, &b.name)).await?;
+    Ok(Json(json!({})))
+}
+
+async fn name_remove(State(st): S, Path((id, tid)): Path<(String, String)>, Query(b): Query<NameBody>) -> RR {
+    records_op(&st, move |c| records::remove_name(c, &id, &tid, &b.base_id, &b.name)).await?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct MergeBody {
+    from: String,
+}
+
+async fn table_merge(State(st): S, Path((id, tid)): Path<(String, String)>, Json(b): Json<MergeBody>) -> RR {
+    records_op(&st, move |c| records::merge(c, &id, &tid, &b.from)).await?;
+    Ok(Json(json!({})))
+}
+
+async fn table_summary(State(st): S, Path((id, tid)): Path<(String, String)>, Query(p): Query<HashMap<String, String>>) -> RR {
+    let test = p.get("test").is_some_and(|v| v == "1");
+    Ok(Json(records_read(&st, move |c| records::summary(c, &id, &tid, test)).await?))
+}
+
+async fn table_export(State(st): S, Path((id, tid)): Path<(String, String)>, Query(p): Query<HashMap<String, String>>) -> Result<Response, Response> {
+    let test = p.get("test").is_some_and(|v| v == "1");
+    let file: String = tid.chars().filter(char::is_ascii_alphanumeric).collect();
+    // The file is streamed in chunks; the first one (or the error, e.g. 404) arrives before the response starts.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, records::AdminErr>>(4);
+    let path = st.db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let r = crate::db::open(&path).map_err(records::AdminErr::from).and_then(|c| records::export_csv(&c, &id, &tid, test, |chunk| tx.blocking_send(Ok(chunk)).is_ok()));
+        if let Err(e) = r {
+            let _ = tx.blocking_send(Err(e));
+        }
+    });
+    let first = match rx.recv().await {
+        Some(Ok(chunk)) => chunk,
+        Some(Err(e)) => return Err(admin_err(e)),
+        None => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    };
+    // An error after the first chunk aborts the download instead of ending it as if the file were complete.
+    let rest = futures_util::stream::unfold(rx, |mut rx| async move {
+        match rx.recv().await? {
+            Ok(chunk) => Some((Ok(chunk), rx)),
+            Err(_) => {
+                tracing::error!("records export failed part-way");
+                Some((Err(std::io::Error::other("export failed")), rx))
+            }
+        }
+    });
+    let body = axum::body::Body::from_stream(futures_util::StreamExt::chain(futures_util::stream::once(async { Ok::<_, std::io::Error>(first) }), rest));
+    Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file}{}.csv\"", if test { "-test" } else { "" }))], body).into_response())
 }

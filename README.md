@@ -58,7 +58,7 @@ The script inspects the environment first, then picks how to deploy:
 | Privileges | Runs directly as root; otherwise uses `sudo`; exits if neither is available |
 | Downloader | `curl` or `wget`; the download is verified against `SHA256SUMS` from the release and aborts on mismatch |
 | systemd | Present: creates a dedicated user and a service enabled at boot. Absent: installs the binary only and prints how to start it manually |
-| Already installed? | Then it **updates**: compares the installed binary with the release and does nothing if it is already the latest; otherwise it replaces the binary (the old one is kept as `telemetrylite.prev`), restarts the service, and **rolls back automatically** if the new version does not start. Your service file and settings are kept; on hosts without systemd it tells you to restart your process |
+| Already installed? | Then it **updates**: compares the installed binary with the release and does nothing if it is already the latest; otherwise it replaces the binary (the old one is kept as `telemetrylite.prev`), restarts the service, and **rolls back automatically** if the new version does not start (restoring the database too when the update migrates it). Your service file and settings are kept; on hosts without systemd it tells you to restart your process |
 | Port in use | Exits if the default 8888 is taken and suggests `--port` |
 | Reverse proxy | With `--domain`: nginx → configured automatically (with login rate limiting) and certbot obtains HTTPS; Caddy → prints a snippet only, never edits your Caddyfile; neither → tells you how to install nginx, never installs packages on its own |
 

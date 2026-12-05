@@ -8,6 +8,7 @@ argon2 = "0.6.0"
 axum = "0.8.9"
 base64 = "0.23.1"
 flate2 = "1.1.11"
+futures-util = { version = "0.3.34", default-features = false }
 hex = "0.4.3"
 maxminddb = { version = "0.32.0", features = ["mmap"] }
 prost = "0.14.4"

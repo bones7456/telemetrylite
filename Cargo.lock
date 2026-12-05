@@ -981,6 +981,7 @@ dependencies = [
  "axum",
  "base64",
  "flate2",
+ "futures-util",
  "hex",
  "maxminddb",
  "prost",

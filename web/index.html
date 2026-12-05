@@ -170,6 +170,19 @@ Steps:
     recordsTitle: 'Records (surveys, ratings, feedback)', autoCreate: 'Create a table on its first record',
     recordLimit: 'Record limit', bytesLimit: 'Storage limit', mbUnit: 'MB',
     recordsHint: 'Turn automatic creation off once your tables exist, so a leaked write key cannot create tables. Writes beyond the limits are refused.',
+    tRecords: 'Records', tSummary: 'Summary', tFields: 'Fields', tManage: 'Manage', exportCsv: 'Export CSV',
+    answers: n => `${n} answers`, average: 'Average', weeklyAvg: 'Weekly average', summaryOf: n => `Summary of ${n} records`,
+    fieldName: 'Field', fieldType: 'Type', fieldOptions: 'Options', required: 'Required', adminOnly: 'Admin only',
+    optionsPh: 'Options, comma-separated', maxLen: 'Max bytes', addField: 'Add field', delete: 'Delete', remove: 'Remove',
+    deleteFieldConfirm: n => `Delete the field "${n}" and its values in every record? This cannot be undone.`,
+    fieldsHint: 'Type and option changes apply to new records; stored values stay as they are. Admin-only fields (status, tags, notes) can never be written by a client; edit them in the Records tab. A field cannot be both required and admin-only.',
+    namesTitle: 'Names', tableNamePh: 'table name or tbl… id', addName: 'Add name',
+    namesHint: 'Clients reach this table by any of its names in /v0/<base id>/<name>, for example both an Airtable table id and its name.',
+    mergeTitle: 'Merge another table into this one', mergeIn: 'Merge into this table',
+    mergeConfirm: (a, b) => `Move all records and names of "${a}" into "${b}" and delete "${a}"? This cannot be undone.`,
+    mergeHint: 'Fields of this table keep their definitions; fields only the other table has are added.',
+    retentionTitle: 'Record retention', retentionHint: 'Records older than this are deleted every hour. 0 keeps them forever (the app\'s record quota still applies).',
+    deleteTable: 'Delete table and its records', deleteTableConfirm: (n, c) => `Delete "${n}" and its ${c} records? This cannot be undone.`,
   },
   zh: {
     logout: '退出', adminPassword: '管理员密码', login: '登录', wrongPassword: '密码错误',
@@ -267,6 +280,19 @@ Steps:
     recordsTitle: '记录(问卷、评分、反馈)', autoCreate: '收到第一条记录时自动建表',
     recordLimit: '记录上限', bytesLimit: '存储上限', mbUnit: 'MB',
     recordsHint: '表建好后关闭自动建表,泄露的写入 key 就不能再建表。超出上限的写入会被拒绝。',
+    tRecords: '记录', tSummary: '汇总', tFields: '字段', tManage: '管理', exportCsv: '导出 CSV',
+    answers: n => `${n} 条回答`, average: '平均', weeklyAvg: '每周平均', summaryOf: n => `共 ${n} 条记录的汇总`,
+    fieldName: '字段', fieldType: '类型', fieldOptions: '选项', required: '必填', adminOnly: '仅管理员',
+    optionsPh: '选项,用逗号分隔', maxLen: '最大字节', addField: '添加字段', delete: '删除', remove: '移除',
+    deleteFieldConfirm: n => `删除字段"${n}"及所有记录里它的值?此操作无法撤销。`,
+    fieldsHint: '类型和选项的修改只对新记录生效,已存的值保持原样。仅管理员字段(状态、标签、备注)客户端永远不能写,在"记录"页编辑。一个字段不能同时必填又仅管理员。',
+    namesTitle: '名称', tableNamePh: '表名或 tbl… id', addName: '添加名称',
+    namesHint: '客户端用 /v0/<base id>/<名称> 里的任一名称都能写到这张表,比如同时用 Airtable 的表 id 和表名。',
+    mergeTitle: '把另一张表合并进来', mergeIn: '合并到这张表',
+    mergeConfirm: (a, b) => `把"${a}"的全部记录和名称移到"${b}",并删除"${a}"?此操作无法撤销。`,
+    mergeHint: '本表字段保留原定义;只有另一张表才有的字段会被加进来。',
+    retentionTitle: '记录保留', retentionHint: '早于此天数的记录每小时清理一次。0 表示永久保留(仍受 App 的记录配额限制)。',
+    deleteTable: '删除表及其记录', deleteTableConfirm: (n, c) => `删除"${n}"及其 ${c} 条记录?此操作无法撤销。`,
   },
 };
 // 默认英语;用户选择的语言记在浏览器本地(存储不可用时退回英语)
@@ -297,7 +323,8 @@ const h = (tag, props, ...kids) => {
 const api = async (method, path, body) => {
   const r = await fetch('/api' + path, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
   if (r.status === 401 && path !== '/login') { location.hash = '#/login'; throw new Error('unauth'); }
-  if (!r.ok) throw new Error(r.status);
+  // Validation errors of the records admin API carry a message ({"error": "..."}); everything else is the status.
+  if (!r.ok) throw new Error((await r.json().catch(() => null))?.error || r.status);
   return r.json();
 };
 const fmt = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(1) + 'k' : String(n);
@@ -669,8 +696,8 @@ const fieldText = v => Array.isArray(v) ? v.join(', ') : typeof v === 'boolean' 
 const tableName = tb => tb.title || tb.names.map(n => n.name).join(' / ');
 const MB = b => (b / 1048576).toFixed(1);
 
-async function tablesView(app, tid) {
-  if (tid) return recordsView(app, tid);
+async function tablesView(app, tid, sub) {
+  if (tid) return recordsView(app, tid, sub);
   const content = h('div'), status = h('span', { class: 'mute' });
   const update = async () => {
     const { tables, usage: u } = await api('GET', `/apps/${app.id}/tables`);
@@ -695,32 +722,151 @@ async function tablesView(app, tid) {
   return appShell(app, 'tables', h('div', { class: 'row' }, h('span', { class: 'sp' }), ...refreshControls(update, status)), content);
 }
 
-async function recordsView(app, tid) {
+const TABLE_TABS = [['records', 'tRecords'], ['summary', 'tSummary'], ['fields', 'tFields'], ['manage', 'tManage']];
+const KINDS = ['text', 'long_text', 'number', 'rating', 'single_select', 'multi_select', 'checkbox', 'date', 'email', 'url'];
+const isSelect = k => k === 'single_select' || k === 'multi_select';
+// Shows a failed save on the control itself (red border, message as tooltip and in `msg`) instead of a dialog.
+const saveWith = async (el, msg, fn) => {
+  try { await fn(); el.style.borderColor = ''; el.title = ''; if (msg) msg.textContent = ''; return true; }
+  catch (e) { if (e.message === 'unauth') return false; el.style.borderColor = 'var(--danger)'; el.title = e.message; if (msg) msg.textContent = e.message; return false; }
+};
+
+async function recordsView(app, tid, sub) {
   const tb = (await api('GET', `/apps/${app.id}/tables`)).tables.find(x => x.id === tid);
   if (!tb) throw new Error(404);
+  sub = TABLE_TABS.some(([k]) => k === sub) ? sub : 'records';
+  const base = `/apps/${app.id}/tables/${tid}`, test = () => getQ().test ? 1 : 0;
+  const status = h('span', { class: 'mute' }), body = h('div');
+  const views = { records: tableRecords, summary: tableSummary, fields: tableFields, manage: tableManage };
+  const load = () => views[sub](app, tb, base, test, body);
+  await load();
+  status.textContent = t('updatedAt', nowLabel());
+  const title = h('input', { placeholder: t('titlePh'), value: tb.title || '', maxlength: 100 });
+  title.addEventListener('change', () => saveWith(title, null, () => api('PATCH', base, { title: title.value })));
+  const sel = h('select', { onchange: e => { setQ('test', +e.target.value); load(); } }, [[0, t('live')], [1, t('testData')]].map(([v, l]) => h('option', { value: v, selected: v === getQ().test }, l)));
+  const csv = h('a', { href: '#', onclick: e => { e.currentTarget.href = `/api${base}/export?test=${test()}`; } }, t('exportCsv'));
+  return appShell(app, 'tables',
+    h('div', { class: 'row' }, h('a', { href: `#/app/${app.id}/tables` }, t('backToTables')), title, h('span', { class: 'mute' }, tb.names.map(n => `${n.base_id} / ${n.name}`).join(', ')),
+      sub === 'records' || sub === 'summary' ? sel : null, csv, h('span', { class: 'sp' }), ...refreshControls(load, status)),
+    h('div', { class: 'tabs' }, TABLE_TABS.map(([k, l]) => h('a', { href: `#/app/${app.id}/tables/${tid}/${k}`, class: k === sub ? 'on' : '' }, t(l)))),
+    body);
+}
+
+// The admin edits only admin-only fields; what a client sent stays as it was sent.
+function adminCell(base, r, f) {
+  const v = r.fields?.[f.name];
+  const save = (el, val) => saveWith(el, null, async () => { r.fields = (await api('PATCH', `${base}/records/${r.id}`, { fields: { [f.name]: val } })).fields; });
+  if (f.type === 'checkbox') {
+    const el = h('input', { type: 'checkbox', checked: v === true });
+    el.addEventListener('change', () => save(el, el.checked));
+    return el;
+  }
+  if (f.type === 'single_select' && f.options) {
+    const el = h('select', {}, h('option', { value: '' }, '—'), f.options.map(o => h('option', { value: o, selected: o === v }, o)));
+    el.addEventListener('change', () => save(el, el.value));
+    return el;
+  }
+  const el = h('input', { value: v == null ? '' : fieldText(v), size: 12 });
+  el.addEventListener('change', () => save(el, el.value));
+  return el;
+}
+
+async function tableRecords(app, tb, base, test, body) {
   let rows = [];
-  const tbody = h('tbody'), more = h('button', {}, t('loadMore')), status = h('span', { class: 'mute' }), empty = h('div', { class: 'mute' });
+  const tbody = h('tbody'), more = h('button', { onclick: () => load(false) }, t('loadMore')), empty = h('div', { class: 'mute' });
   const load = async reset => {
     const before = !reset && rows.length ? `&before=${rows.at(-1).created_at}.${rows.at(-1).id}` : '';
-    const page = await api('GET', `/apps/${app.id}/tables/${tid}/records?test=${getQ().test}${before}`);
+    const page = await api('GET', `${base}/records?test=${test()}${before}`);
     if (reset) { rows = []; tbody.replaceChildren(); }
     rows.push(...page);
     for (const r of page) tbody.append(h('tr', {},
       h('td', { class: 'nw' }, when(r.created_at), r.is_test ? ' 🧪' : ''),
-      tb.fields.map(f => h('td', { class: 'rec' }, r.fields?.[f.name] == null ? '' : fieldText(r.fields[f.name]))),
+      tb.fields.map(f => h('td', { class: 'rec' }, f.admin_only ? adminCell(base, r, f) : r.fields?.[f.name] == null ? '' : fieldText(r.fields[f.name]))),
       h('td', { class: 'mute nw' }, [countryName(r.country), cityName(r.city)].filter(Boolean).join(' / '))));
     more.style.display = page.length < 100 ? 'none' : '';
     empty.textContent = rows.length ? '' : t('noRecords');
   };
   await load(true);
-  status.textContent = t('updatedAt', nowLabel());
-  const title = h('input', { placeholder: t('titlePh'), value: tb.title || '', maxlength: 100 });
-  title.addEventListener('change', () => api('PATCH', `/apps/${app.id}/tables/${tid}`, { title: title.value }));
-  const sel = h('select', { onchange: e => { setQ('test', +e.target.value); load(true); } }, [[0, t('live')], [1, t('testData')]].map(([v, l]) => h('option', { value: v, selected: v === getQ().test }, l)));
-  return appShell(app, 'tables',
-    h('div', { class: 'row' }, h('a', { href: `#/app/${app.id}/tables` }, t('backToTables')), title, h('span', { class: 'mute' }, tb.names.map(n => `${n.base_id} / ${n.name}`).join(', ')), sel, h('span', { class: 'sp' }), ...refreshControls(() => load(true), status)),
+  body.replaceChildren(
     h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, t('colTime')), tb.fields.map(f => h('th', {}, f.title || f.name)), h('th', {}, t('colWhere')))), tbody), empty), more);
+}
+
+async function tableSummary(app, tb, base, test, body) {
+  const s = await api('GET', `${base}/summary?test=${test()}`);
+  const dec = x => (Math.round(x * 100) / 100).toLocaleString(loc());
+  const card = f => {
+    const head = h('h3', {}, f.title || f.name, ' ', h('span', { class: 'mute', style: 'font-weight:400' }, f.type, ' · ', t('answers', f.count)));
+    const parts = [];
+    if (f.avg != null) parts.push(h('div', { class: 'tile' }, h('b', {}, dec(f.avg)), h('span', {}, f.nps != null ? `${t('average')} · NPS ${f.nps}` : `${t('average')} · ${dec(f.min)}–${dec(f.max)}`)));
+    if (f.dist) parts.push(bars(f.dist.map(d => ({ v: String(d.v), n: d.n })), 'n'));
+    if (f.weeks && f.weeks.length > 1) parts.push(h('div', { class: 'mute', style: 'margin-top:8px' }, t('weeklyAvg')), chart(f.weeks.map(w => ({ t: new Date(w.week).toISOString().slice(0, 10), avg: Math.round(w.avg * 100) / 100 })), 'avg', false, t('average')));
+    if (f.top) parts.push(bars(f.top.map(x => ({ v: x.v === 'true' ? '✓' : x.v, n: x.n })), 'n', r => ` · ${Math.round(r.n / Math.max(1, f.total) * 100)}%`));
+    if (f.latest) parts.push(f.latest.length ? f.latest.map(x => h('div', { style: 'margin-bottom:6px' }, h('div', { class: 'mute', style: 'font-size:12px' }, when(x.ts)), h('div', { class: 'rec', style: 'white-space:pre-wrap;word-break:break-word' }, fieldText(x.v)))) : h('div', { class: 'mute' }, t('noData')));
+    return h('div', { class: 'card' }, head, parts.flat());
+  };
+  body.replaceChildren(
+    h('div', { class: 'mute', style: 'margin-bottom:12px' }, t('summaryOf', s.records)),
+    s.fields.length ? h('div', { class: 'grid' }, s.fields.map(card)) : h('div', { class: 'mute' }, t('noData')));
+}
+
+async function tableFields(app, tb, base, test, body) {
+  const reload = async () => { tb.fields = (await api('GET', `/apps/${app.id}/tables`)).tables.find(x => x.id === tb.id)?.fields || []; render(); };
+  const row = f => {
+    const isNew = !f, d = f || { name: '', type: 'single_select', admin_only: true };
+    const name = isNew ? h('input', { placeholder: t('fieldName'), size: 14 }) : h('b', {}, d.name);
+    const type = h('select', {}, KINDS.map(k => h('option', { value: k, selected: k === d.type }, k)));
+    const title = h('input', { placeholder: t('titlePh'), value: d.title || '', size: 12 });
+    const req = h('input', { type: 'checkbox', checked: !!d.required }), adm = h('input', { type: 'checkbox', checked: !!d.admin_only });
+    req.addEventListener('change', () => { if (req.checked) adm.checked = false; });
+    adm.addEventListener('change', () => { if (adm.checked) req.checked = false; });
+    const opts = h('input', { placeholder: t('optionsPh'), value: (d.options || []).join(', '), size: 22 });
+    const min = h('input', { type: 'number', placeholder: 'min', value: d.min ?? '', style: 'width:72px' }), max = h('input', { type: 'number', placeholder: 'max', value: d.max ?? '', style: 'width:72px' });
+    const len = h('input', { type: 'number', placeholder: t('maxLen'), value: d.max_len ?? '', style: 'width:96px' });
+    const msg = h('div', { style: 'color:var(--danger);font-size:12px' });
+    const shown = () => { const k = type.value; opts.style.display = isSelect(k) ? '' : 'none'; min.style.display = max.style.display = k === 'number' || k === 'rating' ? '' : 'none'; len.style.display = ['text', 'long_text', 'email', 'url'].includes(k) ? '' : 'none'; };
+    type.addEventListener('change', shown); shown();
+    const save = h('button', { class: 'p', onclick: async () => {
+      const k = type.value, nv = x => x.value === '' ? undefined : +x.value;
+      const def = { name: isNew ? name.value.trim() : d.name, type: k, title: title.value, required: req.checked, admin_only: adm.checked,
+        options: isSelect(k) ? opts.value.split(',').map(x => x.trim()).filter(Boolean) : undefined, min: nv(min), max: nv(max), max_len: nv(len) };
+      if (await saveWith(save, msg, () => api('PUT', `${base}/fields`, def))) await reload();
+    } }, isNew ? t('addField') : t('save'));
+    const del = isNew ? null : h('a', { class: 'mute', onclick: async () => {
+      if (confirm(t('deleteFieldConfirm', d.name))) { await saveWith(del, msg, () => api('DELETE', `${base}/fields?name=${encodeURIComponent(d.name)}`)); await reload(); }
+    } }, t('delete'));
+    return h('tr', {}, h('td', {}, name), h('td', {}, type), h('td', {}, title),
+      h('td', { class: 'nw' }, h('label', {}, req, t('required'))), h('td', { class: 'nw' }, h('label', {}, adm, t('adminOnly'))),
+      h('td', {}, h('div', { class: 'row', style: 'margin:0' }, opts, min, max, len), msg), h('td', { class: 'nw' }, save, ' ', del));
+  };
+  const render = () => body.replaceChildren(
+    h('div', { class: 'card', style: 'overflow:auto' }, h('table', {},
+      h('thead', {}, h('tr', {}, ['fieldName', 'fieldType', 'titlePh', 'required', 'adminOnly', 'fieldOptions', ''].map(x => h('th', {}, x && t(x))))),
+      h('tbody', {}, tb.fields.map(row), row(null)))),
+    h('div', { class: 'mute' }, t('fieldsHint')));
+  render();
+}
+
+async function tableManage(app, tb, base, test, body) {
+  const { tables } = await api('GET', `/apps/${app.id}/tables`);
+  const msg = h('div', { style: 'color:var(--danger)' });
+  const act = async (el, fn) => { if (await saveWith(el, msg, fn)) route(); };
+  const nb = h('input', { placeholder: 'base id', size: 14 }), nn = h('input', { placeholder: t('tableNamePh'), size: 18 });
+  const addName = h('button', { onclick: () => act(addName, () => api('POST', `${base}/names`, { base_id: nb.value, name: nn.value })) }, t('addName'));
+  const others = tables.filter(x => x.id !== tb.id);
+  const from = h('select', {}, others.map(x => h('option', { value: x.id }, `${tableName(x)} (${x.record_count})`)));
+  const mergeBtn = h('button', { onclick: () => { const o = others.find(x => x.id === from.value); if (o && confirm(t('mergeConfirm', tableName(o), tableName(tb)))) act(mergeBtn, () => api('POST', `${base}/merge`, { from: o.id })); } }, t('mergeIn'));
+  const days = h('input', { type: 'number', min: 0, value: tb.retention_days || 0, style: 'width:90px' });
+  const saveDays = h('button', { class: 'p', onclick: () => act(saveDays, () => api('PATCH', base, { retention_days: +days.value })) }, t('save'));
+  const delBtn = h('button', { class: 'd', onclick: async () => { if (confirm(t('deleteTableConfirm', tableName(tb), tb.record_count))) { await api('DELETE', base); location.hash = `#/app/${app.id}/tables`; } } }, t('deleteTable'));
+  body.replaceChildren(msg,
+    h('div', { class: 'card' }, h('h3', {}, t('namesTitle')),
+      h('div', {}, tb.names.map(n => h('div', {}, `${n.base_id} / ${n.name} `, tb.names.length > 1
+        ? h('a', { class: 'mute', onclick: e => act(e.currentTarget, () => api('DELETE', `${base}/names?base_id=${encodeURIComponent(n.base_id)}&name=${encodeURIComponent(n.name)}`)) }, t('remove')) : null))),
+      h('div', { class: 'row', style: 'margin:8px 0 0' }, nb, nn, addName), h('div', { class: 'mute' }, t('namesHint'))),
+    others.length ? h('div', { class: 'card' }, h('h3', {}, t('mergeTitle')), h('div', { class: 'row', style: 'margin:0' }, from, mergeBtn), h('div', { class: 'mute' }, t('mergeHint'))) : null,
+    h('div', { class: 'card' }, h('h3', {}, t('retentionTitle')), h('div', { class: 'row', style: 'margin:0' }, days, t('daysUnit'), saveDays), h('div', { class: 'mute' }, t('retentionHint'))),
+    h('div', { class: 'card' }, h('h3', {}, t('danger')), delBtn));
 }
 
 // Prompt for AI coding agents, filled with this server's URL, the app id and (once issued) the write key.
@@ -825,7 +971,7 @@ async function route() {
     else if (parts[0] === 'app' && parts[1]) {
       const [app, summary, apps, platforms] = await Promise.all([api('GET', `/apps/${parts[1]}`), api('GET', `/apps/${parts[1]}/summary`), api('GET', '/apps'), api('GET', `/apps/${parts[1]}/platforms`)]);
       app.summary = summary; app.apps = apps; app.platforms = platforms;
-      view = await (VIEWS[parts[2]] || overviewView)(app, parts[3]);
+      view = await (VIEWS[parts[2]] || overviewView)(app, parts[3], parts[4]);
     } else view = await appsView();
     $app.replaceChildren(view);
     schedule();

@@ -248,7 +248,7 @@ if [ "$INIT" = systemd ]; then
   if [ "$MODE" = install ]; then
     say "  - create the system user telemetrylite, the data directory $DATA and the service $UNIT (listening on 127.0.0.1:$PORT, GeoIP auto download=$GEOIP)" "  - 创建系统用户 telemetrylite、数据目录 $DATA、服务 $UNIT(监听 127.0.0.1:$PORT,GeoIP 自动下载=$GEOIP)"
   else
-    say "  - restart the service (existing service file and settings are kept); if the new version does not start, the previous binary is restored automatically" "  - 重启服务(保留现有 service 文件与配置);新版本起不来时自动恢复上一个二进制"
+    say "  - restart the service (existing service file and settings are kept); if the new version does not start, the previous binary (and the database, when the update migrates it) is restored automatically" "  - 重启服务(保留现有 service 文件与配置);新版本起不来时自动恢复上一个二进制(这次更新会迁移数据库时,数据库一并恢复)"
   fi
 else
   say "  - no systemd detected: only the binary is installed, no service is created; start instructions are printed at the end" "  - 未检测到 systemd:只安装二进制,不会创建服务,结束后给出手动启动方式"
@@ -283,6 +283,32 @@ fi
 # keep the current binary so a failed update can be rolled back
 HAVE_PREV=0
 if [ -x "$BIN_PATH" ] && $SUDO cp -p "$BIN_PATH" "$BIN_PATH.prev"; then HAVE_PREV=1; fi
+# A binary that migrates the database leaves a schema the previous binary refuses to open, so when this start will
+# migrate, copy the database too (the service is stopped, so the files are consistent) and restore it on a rollback.
+DB=""; DB_BAK=0
+if [ "$INIT" = systemd ] && [ "$MODE" = upgrade ] && [ "$HAVE_PREV" = 1 ]; then
+  DB=$($SUDO systemctl show -p Environment --value telemetrylite 2>/dev/null | tr ' ' '\n' | sed -n 's/^TL_DB_PATH=//p' | tail -n 1)
+  WD=$($SUDO systemctl show -p WorkingDirectory --value telemetrylite 2>/dev/null); WD=${WD:-$DATA}
+  case $DB in "") DB=$WD/telemetrylite.db;; /*) ;; *) DB=$WD/${DB#./};; esac
+  if $SUDO test -s "$DB"; then
+    have=$($SUDO od -An -j60 -N4 -tu1 "$DB" | awk '{print $1*16777216 + $2*65536 + $3*256 + $4}')
+    want=$(TL_LISTEN=127.0.0.1:0 TL_DB_PATH="$TMP/probe.db" TL_GEOIP_AUTO_UPDATE=false "$TMP/bin" --version 2>/dev/null </dev/null | awk '/^schema /{print $2; exit}')
+    if [ -n "$have" ] && [ -n "$want" ] && [ "$have" -lt "$want" ]; then
+      # A copy taken while the old process still writes would not be a consistent snapshot.
+      if $SUDO systemctl is-active --quiet telemetrylite; then
+        die "the service did not stop, so the database cannot be backed up; nothing was changed" "服务没有停下来,无法备份数据库,未做任何改动"
+      fi
+      say "The new version upgrades the database (schema $have → $want): backing it up to $DB.pre-upgrade first" "新版本会升级数据库结构($have → $want):先备份到 $DB.pre-upgrade"
+      $SUDO rm -f "$DB.pre-upgrade" "$DB.pre-upgrade-wal"
+      if $SUDO cp -p "$DB" "$DB.pre-upgrade" && { ! $SUDO test -f "$DB-wal" || $SUDO cp -p "$DB-wal" "$DB.pre-upgrade-wal"; }; then DB_BAK=1
+      else
+        $SUDO rm -f "$DB.pre-upgrade" "$DB.pre-upgrade-wal"
+        $SUDO systemctl start telemetrylite 2>/dev/null || true
+        die "could not back up the database (is the disk full?); nothing was changed" "备份数据库失败(磁盘满了?),未做任何改动"
+      fi
+    fi
+  fi
+fi
 $SUDO install -m 755 "$TMP/bin" "$BIN_PATH"
 if [ "$MODE" = upgrade ]; then say "✔ Updated /usr/local/bin/telemetrylite" "✔ 已更新 /usr/local/bin/telemetrylite"
 else say "✔ Installed /usr/local/bin/telemetrylite" "✔ 已安装 /usr/local/bin/telemetrylite"; fi
@@ -331,6 +357,12 @@ until dl "http://127.0.0.1:$PORT/" /dev/null 2>/dev/null; do
       warn "the new version did not start: rolling back to the previous binary" "新版本未能启动:正在回滚到上一个二进制"
       $SUDO systemctl stop telemetrylite 2>/dev/null || true
       $SUDO cp -p "$BIN_PATH.prev" "$BIN_PATH"
+      if [ "$DB_BAK" = 1 ]; then
+        say "Restoring the database from before the upgrade" "恢复升级前的数据库"
+        $SUDO rm -f "$DB-wal" "$DB-shm"
+        $SUDO mv -f "$DB.pre-upgrade" "$DB"
+        if $SUDO test -f "$DB.pre-upgrade-wal"; then $SUDO mv -f "$DB.pre-upgrade-wal" "$DB-wal"; fi
+      fi
       $SUDO systemctl restart telemetrylite
       sleep 3
       if dl "http://127.0.0.1:$PORT/" /dev/null 2>/dev/null; then
@@ -343,6 +375,7 @@ until dl "http://127.0.0.1:$PORT/" /dev/null 2>/dev/null; do
   sleep 1
 done
 say "✔ Service running (127.0.0.1:$PORT)" "✔ 服务已运行 (127.0.0.1:$PORT)"
+if [ "$DB_BAK" = 1 ]; then $SUDO rm -f "$DB.pre-upgrade" "$DB.pre-upgrade-wal"; fi
 
 # ---------- Reverse proxy / 反向代理 ----------
 URL="http://127.0.0.1:$PORT/"

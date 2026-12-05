@@ -34,6 +34,8 @@ pub struct AppState {
     pub read_slots: tokio::sync::Semaphore,
     /// `/v0` creates: records per (write key, client IP) in the current minute; the IP is never stored
     pub record_rate: Mutex<HashMap<String, (i64, u32)>>,
+    /// `/v0` creates: KB of request bodies parsed or waiting for the writer, so the queue cannot fill memory
+    pub record_budget: Arc<tokio::sync::Semaphore>,
     /// 管理端/查询用连接(写入走独立线程)
     pub db: Mutex<Connection>,
     pub geo: Arc<geo::Geo>,
@@ -50,7 +52,8 @@ fn env(k: &str) -> Option<String> {
 #[tokio::main]
 async fn main() {
     if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
-        println!("telemetrylite {}", env!("CARGO_PKG_VERSION"));
+        // The second line tells install.sh whether starting this binary will migrate the database.
+        println!("telemetrylite {}\nschema {}", env!("CARGO_PKG_VERSION"), db::SCHEMA_VERSION);
         return;
     }
     tracing_subscriber::fmt().init();
@@ -79,7 +82,7 @@ async fn main() {
     }
     tokio::spawn(retention_job(db_path.clone()));
 
-    let state = Arc::new(AppState { tx, keys: RwLock::new(keys), db_path, read_rate: Mutex::new(HashMap::new()), record_rate: Mutex::new(HashMap::new()), read_slots: tokio::sync::Semaphore::new(4), db: Mutex::new(conn), geo, trusted, salt, sessions: Mutex::new(HashMap::new()) });
+    let state = Arc::new(AppState { tx, keys: RwLock::new(keys), db_path, read_rate: Mutex::new(HashMap::new()), record_rate: Mutex::new(HashMap::new()), record_budget: Arc::new(tokio::sync::Semaphore::new(records::QUEUE_KB)), read_slots: tokio::sync::Semaphore::new(4), db: Mutex::new(conn), geo, trusted, salt, sessions: Mutex::new(HashMap::new()) });
 
     // the page footer shows the running version
     let index = Arc::new(include_str!("../web/index.html").replace("__VERSION__", env!("CARGO_PKG_VERSION")));
@@ -128,7 +131,7 @@ async fn retention_job(db_path: String) {
         let p = db_path.clone();
         let r = tokio::task::spawn_blocking(move || db::purge_expired(&db::open(&p)?)).await;
         match r {
-            Ok(Ok(n)) if n > 0 => i18n::log_tr!(info, "purged {n} expired events", "清理过期事件 {n} 条"),
+            Ok(Ok(n)) if n > 0 => i18n::log_tr!(info, "purged {n} expired events and records", "清理过期事件和记录 {n} 条"),
             Ok(Err(e)) => i18n::log_tr!(warn, "purge failed: {e}", "清理失败: {e}"),
             _ => {}
         }
