@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh-CN.md)
 
-> Status: implemented and released (see the Releases page). This document describes the system **as built**; §10 is a design for an upcoming release; the last section lists what is deliberately not implemented yet.
+> Status: implemented and released (see the Releases page). This document describes the system **as built**; the last section lists what is deliberately not implemented yet.
 > Goal: a lightweight event-collection service — one Rust binary plus SQLite — for iOS / Android and similar apps, compatible with both **TelemetryDeck SDKs** and **OTLP/HTTP Logs**.
 
 ## 1. Decisions
@@ -16,7 +16,7 @@ English | [简体中文](DESIGN.zh-CN.md)
 | Privacy | Never store IPs; GeoIP is resolved in memory and only country / region / city are kept |
 | Onboarding | **AI-assisted integration**: the UI generates a per-app prompt (server URL, app id, key filled in) that a coding agent follows to integrate the SDK |
 | UI languages | English (default) and Chinese, switchable in the page; docs and CLI output are bilingual too |
-| Records (planned) | Surveys, ratings and feedback as tables and records, written with the same write key through an **Airtable-compatible** API (§10) |
+| Records | Surveys, ratings and feedback as tables and records, written with the same write key through an **Airtable-compatible** API (§10) |
 
 ## 2. Architecture
 
@@ -184,9 +184,9 @@ Main dependencies: `axum`, `tokio`, `rusqlite` (bundled), `prost`, `serde_json`,
 - **CI** (`.github/workflows/ci.yml`): `test` (unit tests) and `regress` (shellcheck, `install.sh --dry-run`, a no-LTO `ci`-profile build and `scripts/regress.py --spawn`, which starts the real binary and checks ingest, statistics, privacy — including that no raw IP reaches the database — keys, the platform filter and the admin API) run in parallel. On every push to `main` and on tags, `build` also cross-compiles the x86_64 and aarch64 musl binaries in parallel with `cargo-zigbuild` (so the release path is always tested and the build cache stays warm) and **runs the regression test on the x86_64 artifact**. Only a `v*` tag runs `publish`, and only when `test`, `regress` and both builds are green: it creates the Release with the binaries, `SHA256SUMS` and `install.sh` (repository name filled in). The tag must equal the version in `Cargo.toml` (the single source of truth for the version) or the build fails. Caches (`rust-cache`) and cancelling superseded runs keep it fast.
 - **From source**: `scripts/deploy.sh user@host [domain]` cross-compiles locally and runs `install.sh` remotely.
 
-## 10. Records: surveys, ratings and feedback (planned)
+## 10. Records: surveys, ratings and feedback
 
-> Status: **M1, M2, M3 and updates implemented, not released yet** (§10.8). How to use it: [docs/RECORDS.md](docs/RECORDS.md). Everything else in this document describes the released system.
+> Status: released in 0.3.0 (milestones in §10.8). How to use it: [docs/RECORDS.md](docs/RECORDS.md).
 
 Apps also need to collect structured, low-volume data that people write: in-app feedback, star ratings, survey answers. Today that usually goes to Airtable through its REST API, with a write-only token shipped in the app or on a web page. TelemetryLite adds **tables and records** next to events, reachable with **the same write key**, and its API is **compatible with the create, list, update and upsert operations of Airtable's records API**, so such a client switches by changing the base URL and the token. Deleting, reading one record and the meta API are not offered (§10.3, §10.7).
 

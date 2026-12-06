@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-> 状态:已实现并发布(见 Releases)。本文描述**实际实现**;§10 是即将发布版本的设计稿;最后一节列出有意暂未实现的内容。
+> 状态:已实现并发布(见 Releases)。本文描述**实际实现**;最后一节列出有意暂未实现的内容。
 > 目标:Rust 单二进制 + SQLite 的轻量事件收集服务,面向 iOS / Android 等 App,同时兼容 **TelemetryDeck SDK** 与 **OTLP/HTTP Logs**。
 
 ## 1. 决策
@@ -16,7 +16,7 @@
 | 隐私 | 不存 IP;GeoIP 在内存中解析,只保存国家 / 地区 / 城市 |
 | 接入 | **AI 辅助接入**:界面按 App 生成提示词(已填好服务器地址、App ID、key),编程 agent 照着做完 SDK 集成 |
 | 界面语言 | 英文(默认)与中文,页面内可切换;文档与命令行输出也是双语 |
-| 记录(规划中) | 问卷、评分、反馈以表和记录保存,用同一个写入 key 经**兼容 Airtable** 的 API 写入(§10) |
+| 记录 | 问卷、评分、反馈以表和记录保存,用同一个写入 key 经**兼容 Airtable** 的 API 写入(§10) |
 
 ## 2. 总体架构
 
@@ -184,9 +184,9 @@ scripts/         install.sh(服务器安装)、deploy.sh(从源码部署)、rele
 - **CI**(`.github/workflows/ci.yml`):`test`(单元测试)与 `regress`(shellcheck、`install.sh --dry-run`、不开 LTO 的 `ci` 配置构建,以及 `scripts/regress.py --spawn`——它启动真实二进制,检查写入、统计、隐私(包括原始 IP 不会落库)、key、平台筛选与管理 API)并行运行。`main` 上每次推送和每个标签还会运行 `build`:用 `cargo-zigbuild` 并行交叉编译 x86_64 与 aarch64 的 musl 二进制(这样发布路径始终被验证,构建缓存也保持热),并**对 x86_64 产物再跑一遍回归测试**。只有 `v*` 标签才会运行 `publish`,且要求 `test`、`regress` 和两个架构的编译全部通过:创建 Release,附上二进制、`SHA256SUMS` 与 `install.sh`(已写入仓库名)。标签必须等于 `Cargo.toml` 里的版本(版本号的唯一来源),否则构建失败。缓存(`rust-cache`)和取消被取代的运行让它保持较快。
 - **从源码部署**:`scripts/deploy.sh user@host [域名]` 在本机交叉编译,并在远端运行 `install.sh`。
 
-## 10. 记录:问卷、评分与反馈(规划中)
+## 10. 记录:问卷、评分与反馈
 
-> 状态:**M1、M2、M3 和更新已实现,尚未发布**(§10.8)。使用说明见 [docs/RECORDS.zh-CN.md](docs/RECORDS.zh-CN.md)。本文其余部分描述的是已发布的系统。
+> 状态:已在 0.3.0 发布(里程碑见 §10.8)。使用说明见 [docs/RECORDS.zh-CN.md](docs/RECORDS.zh-CN.md)。
 
 App 还需要收集少量、由人填写的结构化数据:App 内意见反馈、星级评分、问卷答案。现在这类数据通常经 REST API 发到 Airtable,只写令牌直接打包在 App 或网页里。TelemetryLite 在事件之外增加**表与记录**,用**同一个写入 key** 访问,API **兼容 Airtable records API 的新建、列出、更新和 upsert 操作**,这样的客户端改服务器地址和令牌即可切换。删除、读取单条记录和 meta API 不提供(§10.3、§10.7)。
 
