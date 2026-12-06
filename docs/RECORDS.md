@@ -1,9 +1,10 @@
-# Tables and records (Airtable-compatible)
+# Tables and records: a replacement for Airtable
 
 English | [简体中文](RECORDS.zh-CN.md)
 
-Besides events, an app can collect what people write: in-app feedback, star ratings, survey answers. These are **records** in **tables**, sent with **the same write key** as the app's telemetry, through an API that is **compatible with Airtable's records API** (create, list, update, upsert). A client that talks to Airtable today switches by changing the base URL and the token.
+Many apps use Airtable as the place where in-app feedback, star ratings and survey answers end up. TelemetryLite takes over that role: these are **records** in **tables**, sent with **the same write key** as the app's telemetry, through **Airtable's records API** (create, list, update, upsert, with the same paths and bodies). A client that talks to Airtable today switches by changing the base URL and the token, and `scripts/import_airtable.py` brings the existing data along. On top, each record can be linked to what the same user did in the app, and an AI agent can read and summarize it.
 
+- [Compared with Airtable](#compared-with-airtable)
 - [Quick start](#quick-start)
 - [Writing records](#writing-records): create, update, upsert, optional headers, errors
 - [Tables and fields](#tables-and-fields): automatic creation, field types, locking a table
@@ -12,6 +13,22 @@ Besides events, an app can collect what people write: in-app feedback, star rati
 - [Reading records](#reading-records)
 - [Migrating from Airtable](#migrating-from-airtable), including the import script
 - [Limits](#limits)
+
+## Compared with Airtable
+
+| Airtable | TelemetryLite |
+|---|---|
+| Create, list, update and upsert records through the API | Same requests and answers (an upsert also needs `X-TL-User`) |
+| Delete or read one record through the API, the meta API | Not available |
+| `filterByFormula`, views in a list request | Not available; filter in the Tables page or ask through the read API |
+| Text, number, rating, select, checkbox, date, email and URL fields | Same, set on the Fields tab |
+| Attachments, linked records, formulas, lookups, collaborator fields | Not available (imported as text) |
+| Editing any cell by hand, adding rows, creating tables in the UI | Clients write the records; the admin edits only admin-only fields (status, notes) and the table definition. Tables appear with their first record |
+| Grid, filters, interfaces and charts | Records grid with a filter, per-field summaries (averages, weekly trends, distributions, NPS, shares), CSV export |
+| AI fields, automations | An AI agent with a read key summarizes, groups and compares |
+| Several collaborators | One admin |
+| — | Each record linked to the same user's usage events |
+| Plans priced by seats and records | Your own server; the quota is yours to set |
 
 ## Quick start
 

@@ -3,7 +3,7 @@
 [English](DESIGN.md) | 简体中文
 
 > 状态:已实现并发布(见 Releases)。本文描述**实际实现**;最后一节列出有意暂未实现的内容。
-> 目标:Rust 单二进制 + SQLite 的轻量事件收集服务,面向 iOS / Android 等 App,同时兼容 **TelemetryDeck SDK** 与 **OTLP/HTTP Logs**。
+> 目标:Rust 单二进制 + SQLite 的轻量自托管数据后端,面向 iOS / Android 等 App:使用统计上替代 **TelemetryDeck**(接收它的 SDK 与 **OTLP/HTTP Logs**),用户填写的内容上替代 **Airtable**(兼容 Airtable 的记录 API,§10)。
 
 ## 1. 决策
 

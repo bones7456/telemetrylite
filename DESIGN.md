@@ -3,7 +3,7 @@
 English | [简体中文](DESIGN.zh-CN.md)
 
 > Status: implemented and released (see the Releases page). This document describes the system **as built**; the last section lists what is deliberately not implemented yet.
-> Goal: a lightweight event-collection service — one Rust binary plus SQLite — for iOS / Android and similar apps, compatible with both **TelemetryDeck SDKs** and **OTLP/HTTP Logs**.
+> Goal: a lightweight, self-hosted data backend for iOS / Android and similar apps — one Rust binary plus SQLite — that replaces **TelemetryDeck** for usage analytics (its SDKs and **OTLP/HTTP Logs** send here) and **Airtable** for what people write in the app (Airtable's records API, §10).
 
 ## 1. Decisions
 

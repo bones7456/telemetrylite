@@ -2,18 +2,27 @@
 
 [English](README.md) | 简体中文
 
-轻量的事件收集服务:Rust 单二进制 + SQLite。同时兼容 **TelemetryDeck SDK** 与 **OTLP/HTTP Logs**,自带管理界面,以及供 App 使用的写入 key 和供分析使用的只读 key。管理界面支持中文和英文。
+自托管的 App 数据后端:一个 Rust 二进制 + SQLite。用户行为统计上替代 **TelemetryDeck**,用户填写的内容上替代 **Airtable**;每个 App 一个写入 key 两边通用,自带管理界面(中文 / 英文),并提供给 AI agent 用的只读 key。
+
+| 替代 | 你得到的 |
+|---|---|
+| **TelemetryDeck**(使用统计) | TelemetryDeck SDK(以及 OTLP/HTTP Logs)不改代码直接发到这里:用户、会话、留存、版本、错误、原始事件 |
+| **Airtable**(反馈、评分、问卷) | 路径和请求体都相同的 Airtable 记录 API(新建、列出、更新、upsert);「表格」页提供汇总、筛选、字段类型和 CSV 导出;反馈能关联到同一用户的事件;附带导入已有 base 的脚本 |
+| 看板和 SQL | 一个 AI agent,通过自描述的读取 API 回答你的问题 |
+
+不替代的部分:把 Airtable 当电子表格手工编辑的用法(视图、公式、关联表、附件、自动化、多人协作)。详见[从 Airtable 能带过来什么](docs/RECORDS.zh-CN.md#与-airtable-对比)。
 
 > **为 AI agent 优化,接入和分析都是。**
 > - **接入:** 管理界面生成一段提示词,服务器地址、App ID 和写入 key 都已填好。粘贴给 Claude Code、Codex 或 Cursor,agent 就会添加 SDK、指向你的服务器并验证连通性。
 > - **分析:** 签发一个只读 key,粘贴一段很短的提示词,agent 就通过自描述的 API(`/r/v1/`)探索你的数据:它会列出事件类型和自定义参数,附带示例查询和使用指引,拼错参数会被拒绝而不是被猜,每个错误都有 `hint`。不用打开看板,不用安装 MCP,key 只能读一个 App。→ [使用方法](#接入) · [读取 API](docs/READ_API.zh-CN.md)
+
+**从这里开始:简短的[使用手册](docs/MANUAL.zh-CN.md)**:安装、让 agent 接入 App、收集反馈、让 agent 回答你的问题。
 
 - 写入:`/k/<key>/v2/`(TelemetryDeck)、`/v1/logs`(OTLP,protobuf/JSON,支持 gzip)
 - 不存 IP;可选 GeoIP(DB-IP City Lite)解析国家/地区/城市
 - 管理界面:概览(活跃用户与事件、按周留存队列、App 版本随时间变化、热门事件、版本/系统/机型/语言/国家/城市分布)、新用户与回访用户、事件类型、错误、事件浏览器、API key 管理;测试事件被隐藏时有提示;支持手动刷新(默认)和可选的自动刷新,刷新只重新请求数据
 - **给 agent 用的读取 API**:每个 App 的只读 key 加自描述的 JSON API(`/r/v1`),带示例查询、带 `hint` 的结构化错误,以及紧凑的 `md` / `csv` 输出 → [docs/READ_API.zh-CN.md](docs/READ_API.zh-CN.md)
 - **一个应用,多个平台**:iOS 和 Android(以及 macOS、watchOS 等)可以共用一个应用和 key;平台筛选(取自 SDK 上报的操作系统参数)让每个页面都能只看某一个平台
-- **从这里开始**:简短的[使用手册](docs/MANUAL.zh-CN.md):安装、让 agent 接入 App、让 agent 回答你的问题
 - **反馈、评分和问卷**:用同一个写入 key,通过兼容 Airtable 的 API(`/v0`:新建、列出、更新、upsert)写入表和记录;「表格」页提供按字段汇总、筛选、字段类型和 CSV 导出;记录可关联到同一用户的事件;附带从 Airtable 导入已有数据的脚本 → [docs/RECORDS.zh-CN.md](docs/RECORDS.zh-CN.md)
 - **AI 辅助接入**:按 App 生成、信息全部填好的提示词,复制给编程 agent 即可(中英文)
 - 设计说明见 [DESIGN.zh-CN.md](DESIGN.zh-CN.md)

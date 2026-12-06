@@ -2,7 +2,7 @@
 
 English | [简体中文](MANUAL.zh-CN.md)
 
-TelemetryLite collects your app's usage events (and, if you want, feedback, ratings and survey answers) on your own server. You rarely write code for it yourself: **an AI coding agent connects your app, and an AI agent answers your questions about the data.** You copy two prompts from the admin UI; that is all.
+TelemetryLite is your app's data backend on your own server: it takes the place of **TelemetryDeck** for usage analytics and of **Airtable** for feedback, ratings and survey answers. You rarely write code for it yourself: **an AI coding agent connects your app, and an AI agent answers your questions about the data.** You copy two prompts from the admin UI; that is all.
 
 ## 1. Install and log in (once)
 
@@ -24,10 +24,17 @@ The agent finds your platform, adds the SDK, points it at your server, builds th
 Good to know:
 
 - **One app for all platforms.** Paste the same prompt into the iOS and the Android repository; the UI tells the platforms apart.
-- **Want feedback, ratings or a survey too?** Add a sentence when you paste, for example *"also add a feedback form with a 1–5 rating and a comment"*. The prompt tells the agent how to send records to this server. If the app already sends feedback to Airtable, the agent only changes the URL and the token. To bring the old Airtable data along, run the [import script](RECORDS.md#copying-existing-data-scriptsimport_airtablepy) once.
 - Doing it by hand instead: [AGENT_PROMPT.md](AGENT_PROMPT.md) has the same prompt with placeholders.
 
-## 3. Let an agent answer your questions
+## 3. Collect feedback, ratings and surveys (instead of Airtable)
+
+1. **Send it.** When you paste the prompt from step 2, add a sentence such as *"also add a feedback form with a 1–5 rating and a comment"* or *"move our Airtable feedback to this server"*. The agent posts records with the same write key, in Airtable's format; a table and its fields appear with the first record. If the app already uses Airtable, it only changes the URL and the token; run the [import script](RECORDS.md#copying-existing-data-scriptsimport_airtablepy) once to bring the old records along.
+2. **Work with it.** App → **Tables**: on **Fields**, set the types (a rating, the options of a select), add an admin-only field such as *Status* for triage, and lock the table once the fields are right. In **Records**, filter by a field, set the status, and click a user to see what they did in the app. **Summary** shows averages, trends, NPS and shares; **Export CSV** gives everything to a spreadsheet.
+3. **Ask about it** with the agent from step 4: *"Summarize this week's feedback and group it by topic."*
+
+What carries over from Airtable and what does not: [RECORDS.md](RECORDS.md#compared-with-airtable).
+
+## 4. Let an agent answer your questions
 
 1. App → **Settings** → **Issue new read key** (read-only, shown only once).
 2. Under **Analyze with an AI agent**, write your question in the box and press **Copy prompt**.
@@ -43,7 +50,7 @@ The agent reads `/r/v1/`, which describes your data and how to query it, then ru
 
 Ask follow-up questions in the same session; the agent keeps the key and the context. The read key can only read this one app; revoke it in Settings when you are done. (API details: [READ_API.md](READ_API.md).)
 
-## 4. Looking yourself
+## 5. Looking yourself
 
 The admin UI has the same data at a glance: **Overview** (users, events, retention, versions, breakdowns), **Users**, **Events** (raw events), **Event types**, **Errors**, **Tables** (feedback and survey records with summaries, filters and CSV export; see [RECORDS.md](RECORDS.md)) and **Settings**. Every page has a time range, live vs test data, and a platform filter when the app has several platforms.
 
