@@ -9,7 +9,7 @@ their rec… id and createdTime, and running the import again adds only records 
 <base>/<table> of the app, the same path a client then uses on /v0; --to-base / --to-table pick another one.
 
 Values Airtable returns as objects become text: an attachment its URL, a collaborator their name or email, a button
-its label. Lists of linked records stay lists of rec… ids. Field types can be fixed in the admin UI afterwards.
+its label, an AI field its generated value. Lists of linked records stay lists of rec… ids. Field types can be fixed in the admin UI afterwards.
 Exit status 0 = everything was imported.
 """
 import argparse, getpass, http.client, json, os, sys, time, urllib.parse
@@ -43,7 +43,10 @@ def call(url, method="GET", body=None, headers=None):
 
 
 def text(v):
-    """An Airtable object as text: attachment → URL, collaborator → name/email, button → label, barcode → text."""
+    """An Airtable object as text: attachment → URL, collaborator → name/email, button → label, barcode → text,
+    an AI field ({"state", "value"}) → its value (nothing while it has none)."""
+    if isinstance(v, dict) and "state" in v and "value" in v:
+        return text(v["value"]) if v["value"] is not None else None
     if isinstance(v, dict):
         for k in ("url", "name", "email", "label", "text"):
             if isinstance(v.get(k), str) and v[k]:
@@ -58,8 +61,8 @@ def convert(fields):
         if isinstance(v, list):
             # A list of strings stays a list (selects, linked records); attachments and the like become one line of text.
             out[k] = v if all(isinstance(x, str) for x in v) else ", ".join(str(text(x)) for x in v)
-        else:
-            out[k] = text(v)
+        elif (t := text(v)) is not None:
+            out[k] = t
     return out
 
 

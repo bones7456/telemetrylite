@@ -585,7 +585,8 @@ def run():
     s, _, _, r = at("OPTIONS", "/v0/up/Settings", extra={"Origin": "https://example.com", "Access-Control-Request-Method": "PATCH"})
     check("CORS preflight allows PATCH and PUT", s == 204 and "PATCH" in r.getheader("access-control-allow-methods") and "PUT" in r.getheader("access-control-allow-methods"))
     # scripts/import_airtable.py against a fake Airtable: two pages, objects become text, a second run adds nothing
-    pages = {None: {"records": [{"id": "recIMPORTAAAAAAA1", "createdTime": "2024-02-29T08:00:00.000Z", "fields": {"Comment": "from Airtable", "Rating": 4, "Shot": [{"url": "https://x/s.png", "filename": "s.png"}]}}], "offset": "p2"},
+    pages = {None: {"records": [{"id": "recIMPORTAAAAAAA1", "createdTime": "2024-02-29T08:00:00.000Z", "fields": {"Comment": "from Airtable", "Rating": 4, "Shot": [{"url": "https://x/s.png", "filename": "s.png"}],
+                      "Summary (AI)": {"state": "generated", "value": "Likes it", "isStale": False}, "Mood (AI)": {"state": "error", "errorType": "emptyDependency", "value": None, "isStale": False}}}], "offset": "p2"},
              "p2": {"records": [{"id": "recIMPORTAAAAAAA2", "createdTime": "2024-03-01T09:30:00.000Z", "fields": {"Comment": "second page", "Owner": {"id": "usr1", "email": "a@b.c", "name": "Ann"}, "Tags": ["x", "y"]}}]}}
     class Fake(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -602,7 +603,7 @@ def run():
     rows = at("GET", "/r/v1/records?table=m3/Imported", k=rk5)[1]["rows"]
     got = {r["id"]: r for r in rows}
     check("import_airtable.py copies both pages with their ids and creation times", r1.returncode == 0 and len(rows) == 2 and got.get("recIMPORTAAAAAAA1", {}).get("time") == "2024-02-29T08:00:00Z" and got["recIMPORTAAAAAAA2"]["Comment"] == "second page", r1.stdout + r1.stderr + str(rows))
-    check("import_airtable.py turns objects into text (attachment URL, collaborator name) and keeps string lists", got.get("recIMPORTAAAAAAA1", {}).get("Shot") == "https://x/s.png" and got.get("recIMPORTAAAAAAA2", {}).get("Owner") == "Ann" and got["recIMPORTAAAAAAA2"].get("Tags") == ["x", "y"], str(rows))
+    check("import_airtable.py turns objects into text (attachment URL, collaborator name) and keeps string lists", got.get("recIMPORTAAAAAAA1", {}).get("Shot") == "https://x/s.png" and got["recIMPORTAAAAAAA1"].get("Summary (AI)") == "Likes it" and "Mood (AI)" not in got["recIMPORTAAAAAAA1"] and got.get("recIMPORTAAAAAAA2", {}).get("Owner") == "Ann" and got["recIMPORTAAAAAAA2"].get("Tags") == ["x", "y"], str(rows))
     check("running the import again adds nothing", r2.returncode == 0 and "0 records imported" in r2.stdout and "2 were already there" in r2.stdout, r2.stdout + r2.stderr)
     other = req("POST", "/api/apps", {"name": "Records other"})[1]["id"]; ork = req("POST", f"/api/apps/{other}/keys", {"label": "r", "kind": "read"})[1]["key"]
     check("another app's read key cannot see these tables (404)", at("GET", "/v0/appBase1/Ratings", k=ork)[0] == 404)
