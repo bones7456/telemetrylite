@@ -41,6 +41,24 @@ Steps:
    (401 = wrong key, 503 = busy.) Then tell me how to see the event: admin UI -> your app ->
    Events page (it includes test data).
 4. Keep the change minimal: only what is needed to connect. Do not add other events or refactor.
+5. Only if this project already sends records to Airtable (api.airtable.com), or I ask for feedback,
+   ratings or a survey: send them to the same server, which speaks Airtable's records API.
+   - Existing Airtable code: change only the base URL (https://api.airtable.com -> <SERVER_URL>) and
+     the token (-> <WRITE_KEY>); keep the /v0/<base>/<table> paths and the request bodies. Creating and
+     updating records works; listing needs a read key (tlr_...); an upsert (performUpsert) also needs
+     the X-TL-User header below; deleting is not supported: tell me if the code deletes records.
+   - New code: POST <SERVER_URL>/v0/<APP_ID>/Feedback with "Authorization: Bearer <WRITE_KEY>",
+     "Content-Type: application/json" and {"fields": {"Rating": 5, "Comment": "..."}}. The table and
+     its fields are created by the first record. Swift:
+         var req = URLRequest(url: URL(string: "<SERVER_URL>/v0/<APP_ID>/Feedback")!)
+         req.httpMethod = "POST"
+         req.setValue("Bearer <WRITE_KEY>", forHTTPHeaderField: "Authorization")
+         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+         req.httpBody = try JSONSerialization.data(withJSONObject: ["fields": ["Rating": rating, "Comment": text]])
+         let (_, response) = try await URLSession.shared.data(for: req)   // 200 = stored
+     Kotlin and web: the same request with OkHttp or fetch.
+   - If the app sets a user id for telemetry, send it as the header "X-TL-User" too, so a record can
+     be matched to that user's events; send "X-TL-Test: 1" from debug builds.
 ````
 
 Debug builds of the Swift SDK send test-mode events, which show under "Test data" in the UI. Only the TelemetryDeck **Swift** SDK has been verified against this server; for other platforms the server speaks the same `v2` protocol, and OTLP or plain HTTP always works.

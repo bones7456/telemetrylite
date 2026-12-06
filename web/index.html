@@ -113,7 +113,7 @@ const I18N = {
     analysisTitle: 'Analyze with an AI agent',
     analysisHint: 'Copy this prompt into Claude Code, Codex or any agent that can run curl, and write your question in the box before copying. The server URL is filled in; the read key is shown only once, so issue a new read key above and it is filled in automatically.',
     analysisNoKey: 'The read key is not filled in yet. Issue a new read key above.', analysisKeyFilled: 'The new read key is filled in.',
-    analysisPrompt: String.raw`Analyze my app's usage data with my self-hosted TelemetryLite read-only API.
+    analysisPrompt: String.raw`Analyze my app's usage data (and the feedback, ratings or survey answers people sent, if any) with my self-hosted TelemetryLite read-only API.
 
 - Server: <SERVER_URL>
 - Read key: <READ_KEY>  (send it as the header "Authorization: Bearer <READ_KEY>")
@@ -154,7 +154,25 @@ Steps:
        -d '[{"type":"Integration.test","clientUser":"agent-test","sessionID":"s1","isTestMode":"true","payload":{}}]'
    (401 = wrong key, 503 = busy.) Then tell me how to see the event: admin UI -> your app ->
    Events page (it includes test data).
-4. Keep the change minimal: only what is needed to connect. Do not add other events or refactor.`,
+4. Keep the change minimal: only what is needed to connect. Do not add other events or refactor.
+5. Only if this project already sends records to Airtable (api.airtable.com), or I ask for feedback,
+   ratings or a survey: send them to the same server, which speaks Airtable's records API.
+   - Existing Airtable code: change only the base URL (https://api.airtable.com -> <SERVER_URL>) and
+     the token (-> <WRITE_KEY>); keep the /v0/<base>/<table> paths and the request bodies. Creating and
+     updating records works; listing needs a read key (tlr_...); an upsert (performUpsert) also needs
+     the X-TL-User header below; deleting is not supported: tell me if the code deletes records.
+   - New code: POST <SERVER_URL>/v0/<APP_ID>/Feedback with "Authorization: Bearer <WRITE_KEY>",
+     "Content-Type: application/json" and {"fields": {"Rating": 5, "Comment": "..."}}. The table and
+     its fields are created by the first record. Swift:
+         var req = URLRequest(url: URL(string: "<SERVER_URL>/v0/<APP_ID>/Feedback")!)
+         req.httpMethod = "POST"
+         req.setValue("Bearer <WRITE_KEY>", forHTTPHeaderField: "Authorization")
+         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+         req.httpBody = try JSONSerialization.data(withJSONObject: ["fields": ["Rating": rating, "Comment": text]])
+         let (_, response) = try await URLSession.shared.data(for: req)   // 200 = stored
+     Kotlin and web: the same request with OkHttp or fetch.
+   - If the app sets a user id for telemetry, send it as the header "X-TL-User" too, so a record can
+     be matched to that user's events; send "X-TL-Test: 1" from debug builds.`,
     dismiss: 'Dismiss',
     retAfter: (p, n) => n === 0 ? `${p}% in the first week` : `${p}% after ${n} week${n === 1 ? '' : 's'}`, retFirst: d => `First appeared the week of ${d}`, retCount: (u, s) => `${u} of ${s} users`,
     allPlatforms: 'All platforms', platformLabel: 'Platform',
@@ -167,6 +185,8 @@ Steps:
     modeOpen: 'Open', modeStrict: 'Locked', lock: 'Lock structure', unlock: 'Unlock',
     lockHint: 'Open: anyone with the write key can add fields. Lock the table once real data has arrived.',
     backToTables: '← All tables', titlePh: 'Display name', noRecords: 'No records',
+    colUser: 'User', userEventsTip: "This user's events (the same user as in the app's telemetry, when the client sends X-TL-User)", onlyUser: u => `Only user ${u}`,
+    filterField: 'Filter by field…', filterContains: 'contains… (Enter)', filterEquals: 'equals… (Enter)', unchecked: 'not checked', clearFilter: 'Clear',
     recordsTitle: 'Records (surveys, ratings, feedback)', autoCreate: 'Create a table on its first record',
     recordLimit: 'Record limit', bytesLimit: 'Storage limit', mbUnit: 'MB',
     recordsHint: 'Turn automatic creation off once your tables exist, so a leaked write key cannot create tables. Writes beyond the limits are refused.',
@@ -225,7 +245,7 @@ Steps:
     analysisTitle: '让 AI agent 分析数据',
     analysisHint: '把这段提示词复制给 Claude Code、Codex 或任何能执行 curl 的 agent,并先在框里写好你的问题再复制。服务器地址已填好;读取 key 只显示一次:在上方签发新的读取 key 后会自动填进去。',
     analysisNoKey: '读取 key 还没填入,请先在上方签发新的读取 key。', analysisKeyFilled: '新签发的读取 key 已填入。',
-    analysisPrompt: String.raw`用我自托管的 TelemetryLite 只读 API 分析我的 App 的使用数据。
+    analysisPrompt: String.raw`用我自托管的 TelemetryLite 只读 API 分析我的 App 的使用数据(以及用户提交的反馈、评分或问卷回答,如果有的话)。
 
 - 服务器: <SERVER_URL>
 - 读取 key: <READ_KEY>  (放在请求头 "Authorization: Bearer <READ_KEY>" 里发送)
@@ -264,7 +284,25 @@ Steps:
        -d '[{"type":"Integration.test","clientUser":"agent-test","sessionID":"s1","isTestMode":"true","payload":{}}]'
    (401 = key 错误,503 = 服务繁忙。)然后告诉我在哪里看到这条事件:管理界面 → 你的 App →
    「事件」页(包含测试数据)。
-4. 改动保持最小:只做接入所需的部分,不要添加其他事件,也不要重构。`,
+4. 改动保持最小:只做接入所需的部分,不要添加其他事件,也不要重构。
+5. 仅当这个项目已经在往 Airtable(api.airtable.com)发记录,或者我要求做反馈、评分或问卷时:
+   发到同一个服务器,它兼容 Airtable 的记录 API。
+   - 已有 Airtable 代码:只改 base URL(https://api.airtable.com -> <SERVER_URL>)和 token
+     (-> <WRITE_KEY>),/v0/<base>/<table> 路径和请求体保持不变。新建和更新记录可以直接用;列出记录
+     需要读取 key(tlr_...);upsert(performUpsert)还需要下面说的 X-TL-User 请求头;不支持删除,
+     如果代码里删除了记录,告诉我。
+   - 新代码:POST <SERVER_URL>/v0/<APP_ID>/Feedback,请求头 "Authorization: Bearer <WRITE_KEY>"、
+     "Content-Type: application/json",请求体 {"fields": {"Rating": 5, "Comment": "..."}}。表和字段
+     会由第一条记录自动创建。Swift:
+         var req = URLRequest(url: URL(string: "<SERVER_URL>/v0/<APP_ID>/Feedback")!)
+         req.httpMethod = "POST"
+         req.setValue("Bearer <WRITE_KEY>", forHTTPHeaderField: "Authorization")
+         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+         req.httpBody = try JSONSerialization.data(withJSONObject: ["fields": ["Rating": rating, "Comment": text]])
+         let (_, response) = try await URLSession.shared.data(for: req)   // 200 = 已保存
+     Kotlin 和网页:用 OkHttp 或 fetch 发同样的请求。
+   - 如果 App 给遥测设置了用户 id,也把它放在请求头 "X-TL-User" 里发送,这样记录能和这个用户的
+     事件对应起来;debug 构建发 "X-TL-Test: 1"。`,
     dismiss: '关闭',
     retAfter: (p, n) => n === 0 ? `首周 ${p}%` : `${n} 周后留存 ${p}%`, retFirst: d => `首次出现于 ${d} 当周`, retCount: (u, s) => `${s} 人中的 ${u} 人`,
     allPlatforms: '全部平台', platformLabel: '平台',
@@ -277,6 +315,8 @@ Steps:
     modeOpen: '开放', modeStrict: '已锁定', lock: '锁定结构', unlock: '解锁',
     lockHint: '开放:持有写入 key 的任何人都能新增字段。真实数据进来后请锁定。',
     backToTables: '← 全部表', titlePh: '显示名称', noRecords: '没有记录',
+    colUser: '用户', userEventsTip: '这个用户的事件(客户端发了 X-TL-User 时,和遥测里是同一个用户)', onlyUser: u => `只看用户 ${u}`,
+    filterField: '按字段筛选…', filterContains: '包含…(回车)', filterEquals: '等于…(回车)', unchecked: '未勾选', clearFilter: '清除',
     recordsTitle: '记录(问卷、评分、反馈)', autoCreate: '收到第一条记录时自动建表',
     recordLimit: '记录上限', bytesLimit: '存储上限', mbUnit: 'MB',
     recordsHint: '表建好后关闭自动建表,泄露的写入 key 就不能再建表。超出上限的写入会被拒绝。',
@@ -666,12 +706,12 @@ function params(json) {
 }
 
 async function eventsView(app) {
-  let kind = '', rows = [];
-  try { kind = sessionStorage.getItem('evfilter') || ''; sessionStorage.removeItem('evfilter'); } catch {}
+  let kind = '', user = '', rows = [];
+  try { kind = sessionStorage.getItem('evfilter') || ''; sessionStorage.removeItem('evfilter'); user = sessionStorage.getItem('evuser') || ''; sessionStorage.removeItem('evuser'); } catch {}
   const tbody = h('tbody'), more = h('button', {}, t('loadMore')), type = h('input', { placeholder: t('filterPh'), value: kind }), status = h('span', { class: 'mute' });
   const load = async (reset, force) => {
     const before = !reset && rows.length ? `&before=${rows.at(-1).id}` : '';
-    const page = await api('GET', `/apps/${app.id}/events?limit=100&type=${encodeURIComponent(kind)}&platform=${encodeURIComponent(curQ(app).platform || '')}${before}`);
+    const page = await api('GET', `/apps/${app.id}/events?limit=100&type=${encodeURIComponent(kind)}&user=${user}&platform=${encodeURIComponent(curQ(app).platform || '')}${before}`);
     // On refresh, leave the DOM alone when nothing is new so expanded parameters stay open (new events always have a larger id).
     if (reset && !force && rows.length && page[0]?.id === rows[0].id) return;
     if (reset) { rows = []; tbody.replaceChildren(); }
@@ -687,7 +727,8 @@ async function eventsView(app) {
   const controls = refreshControls(() => load(true), status);
   type.addEventListener('keydown', e => { if (e.key === 'Enter') { kind = type.value.trim(); load(true, true); } });
   more.addEventListener('click', () => load(false));
-  return appShell(app, 'events', h('div', { class: 'row' }, type, platformSelect(app, () => load(true, true)), h('span', { class: 'mute' }, t('filterHint')), h('span', { class: 'sp' }), ...controls),
+  const userChip = h('span', { class: 'mute' }, t('onlyUser', user.slice(0, 8)), ' ', h('a', { onclick: () => { user = ''; userChip.remove(); load(true, true); } }, '✕'));
+  return appShell(app, 'events', h('div', { class: 'row' }, user ? userChip : null, type, platformSelect(app, () => load(true, true)), h('span', { class: 'mute' }, t('filterHint')), h('span', { class: 'sp' }), ...controls),
     h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {}, h('thead', {}, h('tr', {}, ['colTime', 'colEvent', 'colEnv', 'colParams'].map(x => h('th', {}, t(x))))), tbody)), more);
 }
 
@@ -771,25 +812,54 @@ function adminCell(base, r, f) {
   return el;
 }
 
+// The record filter of each table (a field and a value) lives for the browser session; the summary sets it too.
+const recFilter = tid => { try { return JSON.parse(sessionStorage.getItem('rf.' + tid)) || {}; } catch { return {}; } };
+const setRecFilter = (tid, f) => { try { sessionStorage.setItem('rf.' + tid, JSON.stringify(f)); } catch {} };
+// Opens the events page with one user's events (the user of a record).
+const userEvents = (app, user) => { try { sessionStorage.setItem('evuser', user); } catch {} location.hash = `#/app/${app.id}/events`; };
+
 async function tableRecords(app, tb, base, test, body) {
-  let rows = [];
-  const tbody = h('tbody'), more = h('button', { onclick: () => load(false) }, t('loadMore')), empty = h('div', { class: 'mute' });
+  let rows = [], flt = recFilter(tb.id);
+  const tbody = h('tbody'), more = h('button', { onclick: () => load(false) }, t('loadMore')), empty = h('div', { class: 'mute' }), msg = h('span', { style: 'color:var(--danger)' });
   const load = async reset => {
     const before = !reset && rows.length ? `&before=${rows.at(-1).created_at}.${rows.at(-1).id}` : '';
-    const page = await api('GET', `${base}/records?test=${test()}${before}`);
+    const by = flt.field ? `&field=${encodeURIComponent(flt.field)}&value=${encodeURIComponent(flt.value ?? '')}` : '';
+    let page;
+    try { page = await api('GET', `${base}/records?test=${test()}${by}${before}`); msg.textContent = ''; } catch (e) { msg.textContent = e.message; page = []; }
     if (reset) { rows = []; tbody.replaceChildren(); }
     rows.push(...page);
     for (const r of page) tbody.append(h('tr', {},
       h('td', { class: 'nw' }, when(r.created_at), r.is_test ? ' 🧪' : ''),
       tb.fields.map(f => h('td', { class: 'rec' }, f.admin_only ? adminCell(base, r, f) : r.fields?.[f.name] == null ? '' : fieldText(r.fields[f.name]))),
+      h('td', { class: 'm nw' }, r.user_hash ? h('a', { title: t('userEventsTip'), onclick: () => userEvents(app, r.user_hash.slice(0, 12)) }, r.user_hash.slice(0, 8)) : ''),
       h('td', { class: 'mute nw' }, [countryName(r.country), cityName(r.city)].filter(Boolean).join(' / '))));
     more.style.display = page.length < 100 ? 'none' : '';
     empty.textContent = rows.length ? '' : t('noRecords');
   };
+  // Filter row: a field and a value (a select or a checkbox offers its choices); the summary's shares set it too.
+  const field = h('select', {}, h('option', { value: '' }, t('filterField')), tb.fields.map(f => h('option', { value: f.name, selected: f.name === flt.field }, f.title || f.name)));
+  const valueBox = h('span');
+  const apply = v => { flt = field.value ? { field: field.value, value: v } : {}; setRecFilter(tb.id, flt); load(true); };
+  const editor = () => {
+    const f = tb.fields.find(x => x.name === field.value);
+    let el;
+    if (f && (isSelect(f.type) && f.options || f.type === 'checkbox')) {
+      const opts = f.type === 'checkbox' ? [['1', '✓'], ['0', t('unchecked')]] : f.options.map(o => [o, o]);
+      el = h('select', { onchange: () => apply(el.value) }, h('option', { value: '' }, '—'), opts.map(([v, l]) => h('option', { value: v, selected: v === flt.value }, l)));
+    } else {
+      el = h('input', { placeholder: f ? t(f.type === 'number' || f.type === 'rating' ? 'filterEquals' : 'filterContains') : '', value: flt.field === field.value ? flt.value ?? '' : '', size: 16, disabled: !f });
+      el.addEventListener('keydown', e => { if (e.key === 'Enter') apply(el.value.trim()); });
+    }
+    valueBox.replaceChildren(el);
+  };
+  field.addEventListener('change', () => { editor(); if (!field.value) apply(''); });
+  editor();
+  const clear = h('a', { onclick: () => { field.value = ''; editor(); apply(''); } }, t('clearFilter'));
   await load(true);
   body.replaceChildren(
+    h('div', { class: 'row' }, field, valueBox, clear, msg),
     h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {},
-      h('thead', {}, h('tr', {}, h('th', {}, t('colTime')), tb.fields.map(f => h('th', {}, f.title || f.name)), h('th', {}, t('colWhere')))), tbody), empty), more);
+      h('thead', {}, h('tr', {}, h('th', {}, t('colTime')), tb.fields.map(f => h('th', {}, f.title || f.name)), h('th', {}, t('colUser')), h('th', {}, t('colWhere')))), tbody), empty), more);
 }
 
 async function tableSummary(app, tb, base, test, body) {
@@ -801,7 +871,9 @@ async function tableSummary(app, tb, base, test, body) {
     if (f.avg != null) parts.push(h('div', { class: 'tile' }, h('b', {}, dec(f.avg)), h('span', {}, f.nps != null ? `${t('average')} · NPS ${f.nps}` : `${t('average')} · ${dec(f.min)}–${dec(f.max)}`)));
     if (f.dist) parts.push(bars(f.dist.map(d => ({ v: String(d.v), n: d.n })), 'n'));
     if (f.weeks && f.weeks.length > 1) parts.push(h('div', { class: 'mute', style: 'margin-top:8px' }, t('weeklyAvg')), chart(f.weeks.map(w => ({ t: new Date(w.week).toISOString().slice(0, 10), avg: Math.round(w.avg * 100) / 100 })), 'avg', false, t('average')));
-    if (f.top) parts.push(bars(f.top.map(x => ({ v: x.v === 'true' ? '✓' : x.v, n: x.n })), 'n', r => ` · ${Math.round(r.n / Math.max(1, f.total) * 100)}%`));
+    // A share links to its records: the records tab opens filtered by this field and value.
+    const pick = v => { setRecFilter(tb.id, { field: f.name, value: f.type === 'checkbox' ? (v === 'true' ? '1' : '0') : v }); location.hash = `#/app/${app.id}/tables/${tb.id}/records`; };
+    if (f.top) parts.push(bars(f.top.map(x => ({ v: x.v, n: x.n })), 'n', r => ` · ${Math.round(r.n / Math.max(1, f.total) * 100)}%`, v => h('a', { onclick: () => pick(v) }, v === 'true' ? '✓' : v)));
     if (f.latest) parts.push(f.latest.length ? f.latest.map(x => h('div', { style: 'margin-bottom:6px' }, h('div', { class: 'mute', style: 'font-size:12px' }, when(x.ts)), h('div', { class: 'rec', style: 'white-space:pre-wrap;word-break:break-word' }, fieldText(x.v)))) : h('div', { class: 'mute' }, t('noData')));
     return h('div', { class: 'card' }, head, parts.flat());
   };

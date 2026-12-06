@@ -27,12 +27,26 @@ curl -s -H "Authorization: Bearer $KEY" https://telemetry.example.com/r/v1/
 | `GET /r/v1/overview` | One call for a first look: users / events / sessions with the change against the previous period, new users, trend, top events, breakdowns (app version, OS version, device, locale, country, city) with each value's share of users, top errors, weekly retention cohorts. |
 | `GET /r/v1/events` | Raw events, newest first. Custom parameters are under `params`. Pages with `cursor`. |
 | `GET /r/v1/query` | Aggregation: `metric` (`events`, `users`, `sessions`; several allowed) grouped by up to 3 fields, optionally per `interval` (`hour`, `day`, `week`, `month`). |
+| `GET /r/v1/records?table=…` | Records of one table (feedback, ratings, survey answers), newest first, one column per field. Pages with `cursor`. |
+| `GET /r/v1/query?table=…` | The same aggregation over a table's records: `records`, `users`, `avg(fields.<name>)`, `min(…)`, `max(…)`, `nps(fields.<0–10 rating>)`. |
 
-Common parameters: `days` (default 7), `since` / `until` (RFC 3339, `YYYY-MM-DD` or unix ms), `test` (`0` live, default; `1` test-mode; `all`), `platform` (e.g. `iOS`, case-insensitive), `tz` (minutes east of UTC for buckets, default 0), `format` (`json`, and `csv` / `md` on `events` and `query`).
+Common parameters: `days` (default 7), `since` / `until` (RFC 3339, `YYYY-MM-DD` or unix ms), `test` (`0` live, default; `1` test-mode; `all`), `platform` (e.g. `iOS`, case-insensitive), `tz` (minutes east of UTC for buckets, default 0), `format` (`json`, and `csv` / `md` on `events`, `records` and `query`).
 
 `events` and `query` also take `type` (exact event name) and repeatable `where=<field>:<value>` (ANDed). `events`: `limit` (max 500), `cursor`. `query`: `metric`, `group_by`, `interval`, `order` (`value` or `key`), `limit` (max 1000).
 
-Fields for `group_by` / `where`: `type`, `platform`, `app_version`, `os_version`, `device_model`, `locale`, `country`, `city`, `build`, `sdk`, and `payload.<key>` for any custom parameter (names are listed under `custom_parameters` in `/r/v1/`).
+Fields for `group_by` / `where`: `type`, `platform`, `user` (the first 12 characters of the user hash), `app_version`, `os_version`, `device_model`, `locale`, `country`, `city`, `build`, `sdk`, and `payload.<key>` for any custom parameter (names are listed under `custom_parameters` in `/r/v1/`).
+
+### Tables and records
+
+`/r/v1/` lists the app's tables under `tables`: their ids and `<base>/<name>` names, fields with types (and options, rating scales), and record counts. `table=` takes a table id, `<base>/<name>`, or a name used in one base only. Without `days` or `since`, record endpoints cover every record. `where=` takes `fields.<name>:<value>` (text contains the value, a number, rating or select equals it, a checkbox is `1` or `0`), `user:<user>`, `country:<code>` or `city:<name>`; `group_by` takes `fields.<name>` (a multi select counts each choice), `user`, `country`, `city` and `test`.
+
+A record's `user` is the same as an event's `user` when the client sent `X-TL-User` with the id its telemetry SDK uses, so `/r/v1/events?where=user:<user>` shows what the person behind a piece of feedback did.
+
+```text
+# the latest one-star ratings, and the average rating per app version
+/r/v1/records?table=Feedback&where=fields.Rating:1&format=md
+/r/v1/query?table=Feedback&metric=records,avg(fields.Rating)&group_by=fields.AppVersion
+```
 
 ```text
 # purchases per plan and country, weekly, last 90 days

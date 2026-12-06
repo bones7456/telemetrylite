@@ -10,7 +10,7 @@ Options: --host HEADER   send this Host header (testing through nginx)
          --nginx         with --base: run the checks that only make sense behind the nginx the installer sets up
 Exit status 0 = all checks passed.
 """
-import argparse, re, gzip, http.client, json, os, socket, sqlite3, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import argparse, re, gzip, http.client, http.server, json, os, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--spawn"); ap.add_argument("--base"); ap.add_argument("--password", default="regress-pw")
@@ -260,7 +260,7 @@ def run():
     check("describe: the app comes from the key", d["app"]["id"] == ra_app and d["app"]["name"] == "ReadA" and d["app"]["retention_days"] == 90)
     check("describe lists event types of live data only", {t["type"] for t in d["event_types"]["rows"]} == {"Purchase.completed", "Page.view"}, str(d["event_types"]))
     check("describe lists platforms and custom parameters", {p["platform"] for p in d["platforms"]} == {"iOS", "Android"} and "plan" in {p["key"] for p in d["custom_parameters"]["rows"]})
-    check("describe documents all endpoints with parameters", {e["path"] for e in d["endpoints"]} == {"/r/v1/", "/r/v1/overview", "/r/v1/events", "/r/v1/query"} and "group_by" in next(e for e in d["endpoints"] if e["path"].endswith("query"))["params"])
+    check("describe documents all endpoints with parameters", {e["path"] for e in d["endpoints"]} == {"/r/v1/", "/r/v1/overview", "/r/v1/events", "/r/v1/query", "/r/v1/records", "/r/v1/query?table=…"} and "group_by" in next(e for e in d["endpoints"] if e["path"].endswith("query"))["params"])
     check("describe carries the guidance for agents (so the prompt can stay short)", len(d["guide_for_agents"]) >= 3 and "overview" in d["guide_for_agents"][0])
     ex = d["examples"]["rows"]; runnable = [e["path"] for e in ex if "<" not in e["path"] and "→" not in e["path"]]
     check("describe: every example without a placeholder runs (200)", len(ex) >= 6 and all(rd(x, rkey)[0] == 200 for x in runnable), str([x for x in runnable if rd(x, rkey)[0] != 200]))
@@ -381,8 +381,8 @@ def run():
     s, j, _, _ = at("POST", "/v0/b/t", raw=b"{oops", extra={"content-type": "application/json"}); check("malformed JSON -> 422 INVALID_REQUEST_UNKNOWN", s == 422 and j["error"]["type"] == "INVALID_REQUEST_UNKNOWN")
     s, j, _, _ = req("POST", "/v0/b/t", {"fields": {"a": 1}}); check("no key -> 401 AUTHENTICATION_REQUIRED", s == 401 and j["error"]["type"] == "AUTHENTICATION_REQUIRED", str(j))
     s, j, _, _ = at("POST", "/v0/appBase1/tblFeedback", {"fields": {"Rating": "four"}}); check("a wrong type without typecast -> 422 INVALID_VALUE_FOR_COLUMN", s == 422 and j["error"]["type"] == "INVALID_VALUE_FOR_COLUMN" and "Rating" in j["error"]["message"], str(j))
-    for method in ("PATCH", "PUT", "DELETE"):
-        s, j, _, _ = at(method, "/v0/appBase1/tblFeedback", {"records": []}); check(f"{method} -> 405 in Airtable's error shape", s == 405 and j["error"]["type"] == "METHOD_NOT_ALLOWED", str(j))
+    for path in ("/v0/appBase1/tblFeedback", "/v0/appBase1/tblFeedback/recAAAAAAAAAAAAAA"):
+        s, j, _, _ = at("DELETE", path); check(f"DELETE {path} -> 405 in Airtable's error shape", s == 405 and j["error"]["type"] == "METHOD_NOT_ALLOWED", str(j))
     s, j, _, _ = at("GET", "/v0/appBase1/tblFeedback/recAAAAAAAAAAAAAA", k=rk); check("GET of a single record -> 404 NOT_FOUND", s == 404 and j["error"]["type"] == "NOT_FOUND")
     c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
     c.request("OPTIONS", "/v0/appBase1/Ratings", headers={"Origin": "https://survey.example", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization,content-type,idempotency-key", **({"Host": args.host} if args.host else {})})
@@ -525,6 +525,85 @@ def run():
     check("delete a table: its records leave the quota and /v0 answers 404", s == 200 and req("DELETE", sb)[0] == 200 and at("GET", "/v0/m2/Survey", k=rk)[0] == 404 and req("GET", f"/api/apps/{app}/tables")[1]["usage"]["records"] == before - 7)
     s, j, _, _ = at("POST", "/v0/m2/Survey", {"fields": {"Score": 4}}, wk4, idem)
     check("an idempotent retry after its table was deleted stores the record again (never an empty 200)", s == 200 and j and j["id"] != first["id"] and j["fields"] == {"Score": 4}, str(j))
+    print("== records M3: filters, the user of a record, /r/v1")
+    wk5 = req("POST", f"/api/apps/{app}/keys", {"label": "m3"})[1]["key"]; rk5 = req("POST", f"/api/apps/{app}/keys", {"label": "m3-read", "kind": "read"})[1]["key"]
+    at("POST", "/v0/m3/Feedback", {"records": [{"fields": {"Comment": "Love the new widget", "Rating": 5, "Tags": ["ui"]}}, {"fields": {"Comment": "Crashes on launch", "Rating": 1, "Tags": ["bug", "ui"]}}]}, wk5, {"X-TL-User": "u-join"})
+    at("POST", "/v0/m3/Feedback", {"fields": {"Comment": "meh", "Rating": 3}}, wk5)
+    td([{"clientUser": "u-join", "sessionID": "s-join", "type": "Joined.before.feedback", "payload": {}}], k=wk5); time.sleep(0.5)
+    fb = T()["Feedback"]; fbase = f"/api/apps/{app}/tables/{fb['id']}/records"
+    n = lambda qs: len(req("GET", f"{fbase}?{qs}")[1])
+    check("grid filter: text contains (any case), a number equals, a multi select has the choice", n("field=Comment&value=CRASH") == 1 and n("field=Rating&value=5") == 1 and n("field=Tags&value=ui") == 2 and n("field=Comment&value=") == 3)
+    s, j, _, _ = req("GET", f"{fbase}?field=Rating&value=five"); check("grid filter: a wrong value for a number -> 400 with a message", s == 400 and "number" in j["error"], str(j))
+    rows = req("GET", f"{fbase}?field=Rating&value=1")[1]; user = (rows[0].get("user_hash") or "")[:12]
+    check("the grid shows the record's user (X-TL-User hashed like events)", len(user) == 12, str(rows))
+    ev = req("GET", f"/api/apps/{app}/events?user={user}")[1]
+    check("the events page filters by that user: the record joins the same user's events", [e["type"] for e in ev] == ["Joined.before.feedback"], str([e["type"] for e in ev]))
+    s, d, _, _ = at("GET", "/r/v1/", k=rk5); tbl = next((x for x in d["tables"]["rows"] if "m3/Feedback" in x["names"]), None)
+    check("/r/v1/ lists the tables with their fields and record counts", s == 200 and tbl and tbl["records"] == 3 and {f["name"]: f["type"] for f in tbl["fields"]}.get("Rating") == "number", str(tbl))
+    s, j, _, _ = at("GET", "/r/v1/records?table=m3/Feedback&where=fields.Rating:1", k=rk5)
+    check("/r/v1/records: one row per record, fields as columns, the 12-character user", s == 200 and len(j["rows"]) == 1 and j["rows"][0]["Comment"] == "Crashes on launch" and j["rows"][0]["user"] == user, str(j))
+    p1 = at("GET", "/r/v1/records?table=Feedback&limit=2", k=rk5)[1]; p2 = at("GET", f"/r/v1/records?table=Feedback&limit=2&cursor={p1['next_cursor']}", k=rk5)[1]
+    ids = [r["id"] for r in p1["rows"] + p2["rows"]]
+    check("/r/v1/records pages by cursor without repeats (a name used in one base is enough)", len(ids) == 3 == len(set(ids)) and p2["next_cursor"] is None, str(ids))
+    s, _, b, _ = at("GET", f"/r/v1/records?table={fb['id']}&format=md", k=rk5)
+    check("/r/v1/records as markdown, by table id", s == 200 and b.decode().startswith("| id | time | user |") and "Comment" in b.decode().splitlines()[0], b[:200])
+    s, j, _, _ = at("GET", "/r/v1/query?table=m3/Feedback&metric=records,users,avg(fields.Rating)", k=rk5)
+    check("/r/v1/query?table=: records, users and the average rating", s == 200 and j["rows"] == [{"records": 3, "users": 1, "avg(fields.Rating)": 3.0}], str(j))
+    s, j, _, _ = at("GET", "/r/v1/query?table=m3/Feedback&group_by=fields.Tags&order=key", k=rk5)
+    check("/r/v1/query?table=: a multi select counts each choice", s == 200 and j["rows"] == [{"fields.Tags": "bug", "records": 1}, {"fields.Tags": "ui", "records": 2}], str(j))
+    s, j, _, _ = at("GET", f"/r/v1/events?where=user:{user}&days=1", k=rk5)
+    check("/r/v1/events?where=user: shows what the person behind a record did", s == 200 and [r["type"] for r in j["rows"]] == ["Joined.before.feedback"], str(j))
+    for path, code in [("/r/v1/records", "missing_table"), ("/r/v1/records?table=Nope", "unknown_table"), ("/r/v1/query?table=Feedback&metric=avg(fields.Comment)", "bad_metric"),
+                       ("/r/v1/records?table=Feedback&platform=iOS", "unknown_parameter"), ("/r/v1/records?table=Feedback&where=fields.Nope:1", "bad_where"),
+                       ("/r/v1/query?table=Feedback&metric=nps(fields.Rating)", "bad_metric"), ("/r/v1/query?table=Feedback&metric=,", "bad_metric")]:
+        s, j, _, _ = at("GET", path, k=rk5); check(f"{path} -> 400 {code} with a hint", s == 400 and j["error"] == code and j["hint"], str(j))
+    check("a write key cannot read records through /r/v1 (403)", at("GET", "/r/v1/records?table=Feedback", wk5)[0] == 403)
+    req("PUT", f"/api/apps/{app}/tables/{fb['id']}/fields", {"name": "Rating", "type": "rating", "min": 0, "max": 10})
+    s, j, _, _ = at("GET", "/r/v1/query?table=Feedback&metric=nps(fields.Rating)", k=rk5)
+    check("nps on a 0–10 rating (5, 1 and 3 are all detractors) -> -100", s == 200 and j["rows"] == [{"nps(fields.Rating)": -100.0}], str(j))
+    print("== records: update and upsert (Airtable's PATCH / PUT)")
+    me = {"X-TL-User": "u-update"}
+    s, rec, _, _ = at("POST", "/v0/up/Profile", {"fields": {"Name": "Ann", "Rating": 3, "Note": "first"}}, wk5, me)
+    s, j, _, _ = at("PATCH", f"/v0/up/Profile/{rec['id']}", {"fields": {"Rating": 5}}, wk5, me)
+    check("PATCH one record: changes what it sends, keeps the rest and the creation time", s == 200 and j["id"] == rec["id"] and j["createdTime"] == rec["createdTime"] and j["fields"] == {"Name": "Ann", "Rating": 5, "Note": "first"}, str(j))
+    s, j, _, _ = at("PATCH", "/v0/up/Profile", {"records": [{"id": rec["id"], "fields": {"Note": None}}]}, wk5, me)
+    check("PATCH a batch: null clears a field", s == 200 and j["records"][0]["fields"] == {"Name": "Ann", "Rating": 5}, str(j))
+    s, j, _, _ = at("PUT", f"/v0/up/Profile/{rec['id']}", {"fields": {"Name": "Ann B."}}, wk5, me)
+    check("PUT one record replaces its fields", s == 200 and j["fields"] == {"Name": "Ann B."}, str(j))
+    s, j, _, _ = at("PATCH", f"/v0/up/Profile/{rec['id']}", {"fields": {"Name": "Mallory"}}, wk5)
+    check("a record sent with X-TL-User cannot be changed without it (403)", s == 403 and j["error"]["type"] == "INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND", str(j))
+    s, j, _, _ = at("PATCH", "/v0/up/Profile/recNOPENOPENOPENO", {"fields": {"Name": "x"}}, wk5, me)
+    check("PATCH of an unknown record -> 404 NOT_FOUND", s == 404 and j["error"]["type"] == "NOT_FOUND", str(j))
+    check("a read key cannot update (403)", at("PATCH", f"/v0/up/Profile/{rec['id']}", {"fields": {"Name": "x"}}, rk5)[0] == 403)
+    ups = lambda v, extra=me: at("PATCH", "/v0/up/Settings", {"performUpsert": {"fieldsToMergeOn": ["Key"]}, "records": [{"fields": {"Key": "theme", "Value": v}}]}, wk5, extra)
+    s1, j1, _, _ = ups("dark"); s2, j2, _, _ = ups("light")
+    check("upsert: the first call creates, the second updates the same record (createdRecords / updatedRecords)",
+          s1 == 200 and s2 == 200 and len(j1["createdRecords"]) == 1 and j1["updatedRecords"] == [] and j2["updatedRecords"] == j1["createdRecords"] and j2["createdRecords"] == [], f"{j1} {j2}")
+    rows = at("GET", "/v0/up/Settings", k=rk5)[1]["records"]
+    check("upsert leaves one record with the latest value", [r["fields"] for r in rows] == [{"Key": "theme", "Value": "light"}], str(rows))
+    s, j, _, _ = ups("x", {}); check("upsert without X-TL-User -> 422 (it only merges within one user)", s == 422 and "X-TL-User" in j["error"]["message"], str(j))
+    s, _, _, r = at("OPTIONS", "/v0/up/Settings", extra={"Origin": "https://example.com", "Access-Control-Request-Method": "PATCH"})
+    check("CORS preflight allows PATCH and PUT", s == 204 and "PATCH" in r.getheader("access-control-allow-methods") and "PUT" in r.getheader("access-control-allow-methods"))
+    # scripts/import_airtable.py against a fake Airtable: two pages, objects become text, a second run adds nothing
+    pages = {None: {"records": [{"id": "recIMPORTAAAAAAA1", "createdTime": "2024-02-29T08:00:00.000Z", "fields": {"Comment": "from Airtable", "Rating": 4, "Shot": [{"url": "https://x/s.png", "filename": "s.png"}]}}], "offset": "p2"},
+             "p2": {"records": [{"id": "recIMPORTAAAAAAA2", "createdTime": "2024-03-01T09:30:00.000Z", "fields": {"Comment": "second page", "Owner": {"id": "usr1", "email": "a@b.c", "name": "Ann"}, "Tags": ["x", "y"]}}]}}
+    class Fake(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            ok = self.headers.get("Authorization") == "Bearer pat-test" and self.path.startswith("/v0/appAT/Feedback")
+            body = json.dumps(pages[qs.get("offset", [None])[0]] if ok else {"error": "AUTHENTICATION_REQUIRED"}).encode()
+            self.send_response(200 if ok else 401); self.send_header("content-type", "application/json"); self.end_headers(); self.wfile.write(body)
+        def log_message(self, *a): pass
+    fake = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake); threading.Thread(target=fake.serve_forever, daemon=True).start()
+    imp = lambda: subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "import_airtable.py"), "--server", base, "--app", app, "--base", "appAT", "--table", "Feedback",
+                                  "--to-base", "m3", "--to-table", "Imported", "--airtable-api", f"http://127.0.0.1:{fake.server_address[1]}"],
+                                 env={**os.environ, "AIRTABLE_TOKEN": "pat-test", "TL_ADMIN_PASSWORD": pw}, capture_output=True, text=True, timeout=60)
+    r1, r2 = imp(), imp(); fake.shutdown()
+    rows = at("GET", "/r/v1/records?table=m3/Imported", k=rk5)[1]["rows"]
+    got = {r["id"]: r for r in rows}
+    check("import_airtable.py copies both pages with their ids and creation times", r1.returncode == 0 and len(rows) == 2 and got.get("recIMPORTAAAAAAA1", {}).get("time") == "2024-02-29T08:00:00Z" and got["recIMPORTAAAAAAA2"]["Comment"] == "second page", r1.stdout + r1.stderr + str(rows))
+    check("import_airtable.py turns objects into text (attachment URL, collaborator name) and keeps string lists", got.get("recIMPORTAAAAAAA1", {}).get("Shot") == "https://x/s.png" and got.get("recIMPORTAAAAAAA2", {}).get("Owner") == "Ann" and got["recIMPORTAAAAAAA2"].get("Tags") == ["x", "y"], str(rows))
+    check("running the import again adds nothing", r2.returncode == 0 and "0 records imported" in r2.stdout and "2 were already there" in r2.stdout, r2.stdout + r2.stderr)
     other = req("POST", "/api/apps", {"name": "Records other"})[1]["id"]; ork = req("POST", f"/api/apps/{other}/keys", {"label": "r", "kind": "read"})[1]["key"]
     check("another app's read key cannot see these tables (404)", at("GET", "/v0/appBase1/Ratings", k=ork)[0] == 404)
     req("DELETE", f"/api/apps/{other}")

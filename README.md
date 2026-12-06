@@ -13,6 +13,8 @@ A lightweight event-collection server: a single Rust binary plus SQLite. It acce
 - Admin UI: overview (active users and events, weekly retention cohorts, app versions over time, top events, breakdowns by app version / OS / device / locale / country / city), new vs returning users, event types, errors, event browser, API key management; a hint when test-mode events are hidden; manual refresh (default) or optional auto refresh that only re-fetches data
 - **One app, several platforms**: iOS and Android (and macOS, watchOS, …) can share one app and key; a platform filter (taken from the SDK's operating-system parameter) narrows every page to one platform
 - **Read API for agents**: per-app read-only keys and a self-describing JSON API (`/r/v1`) with example queries, structured errors with hints and compact `md` / `csv` output → [docs/READ_API.md](docs/READ_API.md)
+- **Start here**: the short [user manual](docs/MANUAL.md): install, let an agent connect your app, let an agent answer your questions
+- **Feedback, ratings and surveys**: tables and records through an Airtable-compatible API (`/v0`: create, list, update, upsert) with the same write key; a Tables page with per-field summaries, filters, field types and CSV export; records linked to the same user's events; an import script for existing Airtable data → [docs/RECORDS.md](docs/RECORDS.md)
 - **AI-assisted integration**: a copy-and-paste prompt for your coding agent, generated per app with everything filled in (English and Chinese)
 - Design notes: [DESIGN.md](DESIGN.md)
 
@@ -124,9 +126,20 @@ OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <key>
 
 LogRecord mapping: `event_name` (or the `event.name` attribute, or the body) → event name; `user.id` / `enduser.id` → anonymous user (salted and hashed before storing); `session.id` → session; resource attributes `service.version`, `os.*`, `device.model.*` → dimension columns; all other attributes go into the payload. Metrics and traces are accepted and discarded.
 
+## Feedback, ratings and surveys
+
+Send what people write (in-app feedback, star ratings, survey answers) to `/v0/{base}/{table}` with the app's write key, in Airtable's format; the table and its fields are created by the first record:
+
+```sh
+curl -X POST https://telemetry.example.com/v0/myapp/Feedback -H "Authorization: Bearer tl_…" \
+  -H "Content-Type: application/json" -d '{"fields": {"Rating": 5, "Comment": "Love it"}}'
+```
+
+A client that uses Airtable today switches by changing the base URL and the token; `scripts/import_airtable.py` copies the existing data. The **Tables** page shows the records, a summary per field, field types and CSV export. Details, limits and what differs from Airtable: **[docs/RECORDS.md](docs/RECORDS.md)**.
+
 ## Analysing data with an AI agent
 
-Issue a **read key** (`tlr_…`, read-only, bound to one app) under Settings → "Read API keys", press "Copy prompt" in "Analyze with an AI agent", paste it into Claude Code, Codex or any agent that can run `curl`, and add your question. The agent starts at `GET /r/v1/`, which describes the app's data and every endpoint, then uses `/r/v1/overview`, `/r/v1/query` and `/r/v1/events`. Details: **[docs/READ_API.md](docs/READ_API.md)**.
+Issue a **read key** (`tlr_…`, read-only, bound to one app) under Settings → "Read API keys", press "Copy prompt" in "Analyze with an AI agent", paste it into Claude Code, Codex or any agent that can run `curl`, and add your question. The agent starts at `GET /r/v1/`, which describes the app's data and every endpoint, then uses `/r/v1/overview`, `/r/v1/query` and `/r/v1/events`, and `/r/v1/records` for feedback and survey answers. Details: **[docs/READ_API.md](docs/READ_API.md)**.
 
 ## Data and privacy
 

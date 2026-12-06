@@ -27,12 +27,26 @@ curl -s -H "Authorization: Bearer $KEY" https://telemetry.example.com/r/v1/
 | `GET /r/v1/overview` | 一次调用看全貌:用户 / 事件 / 会话及与上一周期的变化、新用户、趋势、热门事件、各维度分布(App 版本、系统版本、机型、语言、国家、城市,含用户占比)、错误 Top、按周留存。 |
 | `GET /r/v1/events` | 原始事件,新的在前。自定义参数在 `params` 下。用 `cursor` 翻页。 |
 | `GET /r/v1/query` | 聚合:`metric`(`events`、`users`、`sessions`,可多个)按最多 3 个字段分组,可选按 `interval`(`hour`、`day`、`week`、`month`)分桶。 |
+| `GET /r/v1/records?table=…` | 一张表的记录(反馈、评分、问卷回答),新的在前,每个字段一列。用 `cursor` 翻页。 |
+| `GET /r/v1/query?table=…` | 对表里的记录做同样的聚合:`records`、`users`、`avg(fields.<字段>)`、`min(…)`、`max(…)`、`nps(fields.<0–10 评分>)`。 |
 
-通用参数:`days`(默认 7)、`since` / `until`(RFC 3339、`YYYY-MM-DD` 或毫秒时间戳)、`test`(`0` 正式数据,默认;`1` 测试模式;`all`)、`platform`(如 `iOS`,不区分大小写)、`tz`(分桶用的相对 UTC 东移分钟数,默认 0)、`format`(`json`;`events` 和 `query` 另支持 `csv` / `md`)。
+通用参数:`days`(默认 7)、`since` / `until`(RFC 3339、`YYYY-MM-DD` 或毫秒时间戳)、`test`(`0` 正式数据,默认;`1` 测试模式;`all`)、`platform`(如 `iOS`,不区分大小写)、`tz`(分桶用的相对 UTC 东移分钟数,默认 0)、`format`(`json`;`events`、`records` 和 `query` 另支持 `csv` / `md`)。
 
 `events` 和 `query` 还支持 `type`(精确事件名)和可重复的 `where=<字段>:<值>`(取交集)。`events`:`limit`(最大 500)、`cursor`。`query`:`metric`、`group_by`、`interval`、`order`(`value` 或 `key`)、`limit`(最大 1000)。
 
-`group_by` / `where` 可用字段:`type`、`platform`、`app_version`、`os_version`、`device_model`、`locale`、`country`、`city`、`build`、`sdk`,以及任意自定义参数 `payload.<key>`(参数名见 `/r/v1/` 的 `custom_parameters`)。
+`group_by` / `where` 可用字段:`type`、`platform`、`user`(用户哈希的前 12 个字符)、`app_version`、`os_version`、`device_model`、`locale`、`country`、`city`、`build`、`sdk`,以及任意自定义参数 `payload.<key>`(参数名见 `/r/v1/` 的 `custom_parameters`)。
+
+### 表和记录
+
+`/r/v1/` 在 `tables` 下列出 App 的表:表 id 和 `<base>/<名称>`、字段及类型(以及选项、评分范围)、记录数。`table=` 可以填表 id、`<base>/<名称>`,或只在一个 base 里用到的名称。记录相关的接口不带 `days` 或 `since` 时覆盖全部记录。`where=` 支持 `fields.<字段>:<值>`(文本包含该值,数字、评分、选项等于该值,勾选框填 `1` 或 `0`)、`user:<用户>`、`country:<代码>`、`city:<名称>`;`group_by` 支持 `fields.<字段>`(多选的每个选项各算一次)、`user`、`country`、`city` 和 `test`。
+
+客户端用 `X-TL-User` 发送了与遥测 SDK 相同的用户 id 时,记录的 `user` 与事件的 `user` 一致,所以 `/r/v1/events?where=user:<用户>` 能看到写这条反馈的人在 App 里做了什么。
+
+```text
+# 最近的一星评价,以及各 App 版本的平均评分
+/r/v1/records?table=Feedback&where=fields.Rating:1&format=md
+/r/v1/query?table=Feedback&metric=records,avg(fields.Rating)&group_by=fields.AppVersion
+```
 
 ```text
 # 近 90 天,按套餐和国家统计每周的购买

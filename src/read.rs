@@ -27,7 +27,10 @@ const DAY: i64 = 86_400_000;
 const COMMON: [&str; 7] = ["days", "since", "until", "test", "platform", "tz", "format"];
 const EVENTS_PARAMS: [&str; 4] = ["type", "where", "limit", "cursor"];
 const QUERY_PARAMS: [&str; 7] = ["type", "where", "metric", "group_by", "interval", "order", "limit"];
-const FIELDS_HINT: &str = "type, platform, app_version, os_version, device_model, locale, country, city, build, sdk, payload.<key>";
+const FIELDS_HINT: &str = "type, platform, user, app_version, os_version, device_model, locale, country, city, build, sdk, payload.<key>";
+
+/// Tables and records (DESIGN.md §10.6): `/r/v1/records` and `/r/v1/query?table=`.
+mod records;
 
 // ---------- errors ----------
 
@@ -220,6 +223,8 @@ fn field(name: &str, qb: &mut Qb) -> Result<String, ApiErr> {
         "platform" | "os" => "os".to_string(),
         "build" => "build".to_string(),
         "sdk" => "sdk".to_string(),
+        // The first 12 characters of the user hash, as /r/v1/events and /r/v1/records show it: joins records to events.
+        "user" => "substr(user_hash, 1, 12)".to_string(),
         other => DIMS.iter().find(|(n, _)| *n == other).map(|(_, e)| e.to_string())
             .ok_or_else(|| ApiErr::bad("unknown_field", format!("unknown field {other:?}"), format!("valid fields: {FIELDS_HINT}")))?,
     })
@@ -359,10 +364,14 @@ fn respond(p: &P, body: Value, rows_key: Option<&str>) -> RR {
             ).into_response();
             let h = resp.headers_mut();
             h.insert("x-tl-truncated", body["meta"]["truncated"].as_bool().unwrap_or(false).to_string().parse().unwrap());
-            if let Some(c) = body["next_cursor"].as_i64() { h.insert("x-tl-next-cursor", c.to_string().parse().unwrap()); }
+            match &body["next_cursor"] {
+                Value::Number(c) => { h.insert("x-tl-next-cursor", c.to_string().parse().unwrap()); }
+                Value::String(c) => { if let Ok(v) = c.parse() { h.insert("x-tl-next-cursor", v); } }
+                _ => {}
+            }
             Ok(resp)
         }
-        (f, None) if f == "csv" || f == "md" => Err(ApiErr::bad("bad_format", format!("format={f} is not available here"), "only /r/v1/events and /r/v1/query support csv and md; use format=json")),
+        (f, None) if f == "csv" || f == "md" => Err(ApiErr::bad("bad_format", format!("format={f} is not available here"), "only /r/v1/events, /r/v1/records and /r/v1/query support csv and md; use format=json")),
         (f, _) => Err(ApiErr::bad("bad_format", format!("format={f:?}"), "use format=json (default), csv or md")),
     }
 }
@@ -376,6 +385,7 @@ pub fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/r/v1/overview", get(overview))
         .route("/r/v1/events", get(events))
         .route("/r/v1/query", get(query))
+        .route("/r/v1/records", get(records::records))
         .layer(middleware::from_fn_with_state(st, auth))
 }
 
@@ -405,6 +415,16 @@ fn endpoints() -> Value {
               "order": "value (first metric, descending; default without interval) or key (by t/group; default with interval)",
               "limit": "default 100, max 1000", "format": "json (default), csv or md" })),
           "example": "/r/v1/query?type=Purchase.completed&metric=events,users&group_by=payload.plan,country&interval=week&days=90" },
+        { "path": "/r/v1/records", "description": "Records of one table (feedback, ratings, survey answers), newest first; each field is a column. Pages by `cursor`. Without days/since it covers every record.",
+          "params": { "table": "required: a table id, <base>/<name> or a name from `tables`", "days": "window ending now (or at `until`); default: all records", "since": "window start", "until": "window end",
+                      "test": "0 = live (default), 1 = test, all = both", "where": "fields.<name>:<value> (text contains, number/rating/select equals, checkbox 1 or 0), user:<user>, country:<code>, city:<name>; repeatable (AND)",
+                      "limit": "default 100, max 500", "cursor": "next_cursor from the previous page", "format": "json (default), csv or md" },
+          "example": "/r/v1/records?table=Feedback&where=fields.Rating:1&format=md" },
+        { "path": "/r/v1/query?table=…", "description": "Aggregates over one table's records instead of events.",
+          "params": { "table": "required, as above", "metric": "records (default), users, avg(fields.<name>), min(…), max(…), nps(fields.<0–10 rating>); comma-separate for several",
+                      "group_by": "up to 3 of: fields.<name> (a multi select counts each choice), user, country, city, test", "interval": "none (default), hour, day, week or month (by creation time)",
+                      "where": "as in /r/v1/records", "days": "default: all records", "since": "", "until": "", "test": "", "tz": "minutes east of UTC for buckets", "order": "value or key", "limit": "default 100, max 1000", "format": "json, csv or md" },
+          "example": "/r/v1/query?table=Feedback&metric=records,avg(fields.Rating)&group_by=fields.AppVersion" },
     ])
 }
 
@@ -426,9 +446,10 @@ async fn describe(State(st): S, Extension(ctx): Extension<Ctx>, Query(raw): Quer
         }
         // Custom parameter names, sampled from the newest live events.
         let params = q(c, "SELECT j.key key, COUNT(*) events FROM (SELECT payload FROM signal WHERE app_id=?1 AND is_test=0 ORDER BY id DESC LIMIT 2000), json_each(payload) j GROUP BY j.key ORDER BY events DESC LIMIT 100", &[&a2])?;
-        Ok((info, first, last, counts, platforms, types, params))
+        let tables = records::describe(c, &a2)?;
+        Ok((info, first, last, counts, platforms, types, params, tables))
     }).await?;
-    let (info, first, last, counts, platforms, types, params) = out;
+    let (info, first, last, counts, platforms, types, params, tables) = out;
     let ms = |v: &[Value]| v.first().and_then(|r| r["t"].as_i64()).map(iso);
     let Some(info) = info.first() else { return Err(ApiErr::bad("app_not_found", "the app of this key no longer exists", "issue a new key")); };
     Ok(Json(json!({
@@ -439,8 +460,10 @@ async fn describe(State(st): S, Extension(ctx): Extension<Ctx>, Query(raw): Quer
         "platforms": platforms,
         "event_types": { "window_days": 30, "live_only": true, "rows": types },
         "custom_parameters": { "note": "names usable as payload.<key> in where/group_by (sampled from the newest 2000 live events)", "rows": params },
+        "tables": { "note": "records people wrote (feedback, ratings, surveys), sent to /v0 like Airtable. Read them with /r/v1/records?table=<id or base/name> and aggregate with /r/v1/query?table=…; a record's user is the same as an event's user when the client sent X-TL-User", "rows": tables },
         "guide_for_agents": [
             "Start with /r/v1/overview, then drill down with /r/v1/query (aggregations) and /r/v1/events (raw events). For large tables add format=md or format=csv to save tokens.",
+            "Feedback, ratings and survey answers are records in `tables`: /r/v1/records lists them, /r/v1/query?table=… aggregates them. To see what the person behind a record did, use /r/v1/events?where=user:<the record's user>.",
             "Errors are JSON with a `hint`: read it and fix the request. Only call /r/v1/*; this API is read-only, do not try to change data.",
             "Report findings with the numbers and the time window behind them. If the data is too thin to conclude anything (few users, short window, test-only data), say so instead of guessing.",
             "Keep the read key secret: do not write it into files, logs or commits.",
@@ -455,6 +478,10 @@ async fn describe(State(st): S, Extension(ctx): Extension<Ctx>, Query(raw): Quer
             { "ask": "top errors", "path": "/r/v1/query?type=TelemetryDeck.Error.occurred&group_by=payload.TelemetryDeck.Error.id&days=7" },
             { "ask": "latest raw events as a table", "path": "/r/v1/events?limit=20&format=md" },
             { "ask": "retention", "path": "/r/v1/overview → retention" },
+            { "ask": "latest feedback as a table", "path": "/r/v1/records?table=<table>&limit=20&format=md" },
+            { "ask": "average rating per week", "path": "/r/v1/query?table=<table>&metric=records,avg(fields.<rating>)&interval=week" },
+            { "ask": "answers to one question", "path": "/r/v1/query?table=<table>&group_by=fields.<field>" },
+            { "ask": "what a user who sent a record did", "path": "/r/v1/events?where=user:<user>&until=<record time>&days=7" },
         ] },
         "fields": FIELDS_HINT,
         "endpoints": endpoints(),
@@ -587,6 +614,9 @@ async fn events(State(st): S, Extension(ctx): Extension<Ctx>, Query(raw): Query<
 
 async fn query(State(st): S, Extension(ctx): Extension<Ctx>, Query(raw): Query<Vec<(String, String)>>) -> RR {
     let p = P(raw);
+    if p.get("table").is_some() {
+        return records::query(st, ctx, p).await;
+    }
     p.check(&[&COMMON, &QUERY_PARAMS])?;
     let w = window(&p)?;
     let limit = p.int("limit", 100, 1, 1000)?;

@@ -13,6 +13,8 @@
 - 管理界面:概览(活跃用户与事件、按周留存队列、App 版本随时间变化、热门事件、版本/系统/机型/语言/国家/城市分布)、新用户与回访用户、事件类型、错误、事件浏览器、API key 管理;测试事件被隐藏时有提示;支持手动刷新(默认)和可选的自动刷新,刷新只重新请求数据
 - **给 agent 用的读取 API**:每个 App 的只读 key 加自描述的 JSON API(`/r/v1`),带示例查询、带 `hint` 的结构化错误,以及紧凑的 `md` / `csv` 输出 → [docs/READ_API.zh-CN.md](docs/READ_API.zh-CN.md)
 - **一个应用,多个平台**:iOS 和 Android(以及 macOS、watchOS 等)可以共用一个应用和 key;平台筛选(取自 SDK 上报的操作系统参数)让每个页面都能只看某一个平台
+- **从这里开始**:简短的[使用手册](docs/MANUAL.zh-CN.md):安装、让 agent 接入 App、让 agent 回答你的问题
+- **反馈、评分和问卷**:用同一个写入 key,通过兼容 Airtable 的 API(`/v0`:新建、列出、更新、upsert)写入表和记录;「表格」页提供按字段汇总、筛选、字段类型和 CSV 导出;记录可关联到同一用户的事件;附带从 Airtable 导入已有数据的脚本 → [docs/RECORDS.zh-CN.md](docs/RECORDS.zh-CN.md)
 - **AI 辅助接入**:按 App 生成、信息全部填好的提示词,复制给编程 agent 即可(中英文)
 - 设计说明见 [DESIGN.zh-CN.md](DESIGN.zh-CN.md)
 
@@ -125,9 +127,20 @@ OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <key>
 
 LogRecord 映射:`event_name`(或属性 `event.name`,或 body)→ 事件名;`user.id`/`enduser.id` → 匿名用户(加盐哈希后存储);`session.id` → 会话;Resource 的 `service.version`、`os.*`、`device.model.*` → 维度列;其余属性进 payload。Metrics/Traces 直接返回成功并丢弃。
 
+## 反馈、评分和问卷
+
+把用户填写的内容(App 内反馈、星级评分、问卷回答)用 App 的写入 key、按 Airtable 的格式发到 `/v0/{base}/{table}`;表和字段会由第一条记录自动创建:
+
+```sh
+curl -X POST https://telemetry.example.com/v0/myapp/Feedback -H "Authorization: Bearer tl_…" \
+  -H "Content-Type: application/json" -d '{"fields": {"Rating": 5, "Comment": "很好用"}}'
+```
+
+现在对接 Airtable 的客户端,改一下服务器地址和令牌即可切换;`scripts/import_airtable.py` 可以复制已有数据。「表格」页显示记录、按字段的汇总、字段类型和 CSV 导出。详情、限制以及与 Airtable 的差异见 **[docs/RECORDS.zh-CN.md](docs/RECORDS.zh-CN.md)**。
+
 ## 让 AI agent 分析数据
 
-在设置 →「读取 API key」签发**读取 key**(`tlr_…`,只读,绑定一个 App),在「让 AI agent 分析数据」点「复制提示词」,粘贴给 Claude Code、Codex 或任何能执行 `curl` 的 agent,再补上你的问题。agent 从 `GET /r/v1/` 开始,它会说明这个 App 的数据和所有接口,然后使用 `/r/v1/overview`、`/r/v1/query` 和 `/r/v1/events`。详情见 **[docs/READ_API.zh-CN.md](docs/READ_API.zh-CN.md)**。
+在设置 →「读取 API key」签发**读取 key**(`tlr_…`,只读,绑定一个 App),在「让 AI agent 分析数据」点「复制提示词」,粘贴给 Claude Code、Codex 或任何能执行 `curl` 的 agent,再补上你的问题。agent 从 `GET /r/v1/` 开始,它会说明这个 App 的数据和所有接口,然后使用 `/r/v1/overview`、`/r/v1/query` 和 `/r/v1/events`,反馈和问卷回答用 `/r/v1/records`。详情见 **[docs/READ_API.zh-CN.md](docs/READ_API.zh-CN.md)**。
 
 ## 数据与隐私
 

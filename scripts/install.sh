@@ -346,7 +346,8 @@ if [ "$MODE" = upgrade ] && [ -f "$UNIT" ]; then
 fi
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable telemetrylite >/dev/null 2>&1
-$SUDO systemctl restart telemetrylite
+# A failed start must reach the health check below, which rolls back; under set -e it would exit here instead.
+$SUDO systemctl restart telemetrylite || true
 
 i=0
 until dl "http://127.0.0.1:$PORT/" /dev/null 2>/dev/null; do

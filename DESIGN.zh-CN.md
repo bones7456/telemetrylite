@@ -186,9 +186,9 @@ scripts/         install.sh(服务器安装)、deploy.sh(从源码部署)、rele
 
 ## 10. 记录:问卷、评分与反馈(规划中)
 
-> 状态:**M1、M2 已实现,尚未发布**(§10.8);M3 仍是设计稿。本文其余部分描述的是已发布的系统。
+> 状态:**M1、M2、M3 和更新已实现,尚未发布**(§10.8)。使用说明见 [docs/RECORDS.zh-CN.md](docs/RECORDS.zh-CN.md)。本文其余部分描述的是已发布的系统。
 
-App 还需要收集少量、由人填写的结构化数据:App 内意见反馈、星级评分、问卷答案。现在这类数据通常经 REST API 发到 Airtable,只写令牌直接打包在 App 或网页里。TelemetryLite 在事件之外增加**表与记录**,用**同一个写入 key** 访问,API **兼容 Airtable records API 的新建与列出操作**,只做新建和列出的客户端改服务器地址和令牌即可切换。Airtable 的其他操作不提供(§10.3、§10.7)。
+App 还需要收集少量、由人填写的结构化数据:App 内意见反馈、星级评分、问卷答案。现在这类数据通常经 REST API 发到 Airtable,只写令牌直接打包在 App 或网页里。TelemetryLite 在事件之外增加**表与记录**,用**同一个写入 key** 访问,API **兼容 Airtable records API 的新建、列出、更新和 upsert 操作**,这样的客户端改服务器地址和令牌即可切换。删除、读取单条记录和 meta API 不提供(§10.3、§10.7)。
 
 ### 10.1 为什么单独建模
 
@@ -279,12 +279,14 @@ ALTER TABLE app ADD COLUMN auto_create_tables INTEGER NOT NULL DEFAULT 1;
 ### 10.3 兼容 Airtable 的 API(`/v0`)
 
 ```
-POST    /v0/{baseId}/{tableIdOrName}   新建记录   写入 key
-GET     /v0/{baseId}/{tableIdOrName}   列出记录   读取 key
-OPTIONS /v0/*                          CORS 预检  无需 key
+POST      /v0/{baseId}/{tableIdOrName}              新建记录          写入 key
+GET       /v0/{baseId}/{tableIdOrName}              列出记录          读取 key
+PATCH/PUT /v0/{baseId}/{tableIdOrName}              更新记录、upsert  写入 key
+PATCH/PUT /v0/{baseId}/{tableIdOrName}/{recordId}   更新一条记录      写入 key
+OPTIONS   /v0/*                                     CORS 预检         无需 key
 ```
 
-- **认证**:`Authorization: Bearer <key>`。App 由 key 决定;`baseId` 只是该 App 内的一个命名空间,不授予任何权限。读取 key 不能 `POST`,写入 key 不能 `GET`(`403`)。写入 key 打包进 App 或放在网页上就等于公开,所以**它永远不能读、列出、修改或删除记录**。
+- **认证**:`Authorization: Bearer <key>`。App 由 key 决定;`baseId` 只是该 App 内的一个命名空间,不授予任何权限。读取 key 不能 `POST`,写入 key 不能 `GET`(`403`)。写入 key 打包进 App 或放在网页上就等于公开,所以**它永远不能读、列出或删除记录**,也只能修改它能指明的记录(见下面的「更新」)。
 - **表**:在 `record_table_name` 里精确查找 `(baseId, tableIdOrName)`,所以两个 base 里的同名表仍是两张表,与 Airtable 一致。`tblXXXXXXXXXXXXXX`(迁移过来的客户端保留的 Airtable 表 id)和 `Ratings` 都能用。自动建表开启时,`POST` 遇到不存在的组合会新建一张表。`GET` 从不写任何东西:表不存在就返回 `404 NOT_FOUND`。Airtable 允许同一张表既用 id 又用名字访问;这里每种写法第一次都会各建一张表,所以客户端两种写法都用时,管理员要把第二种写法加为同一张表的另一个名字(界面提供这个操作,也能合并误建的两张表)。
 - **新建,支持 Airtable 的两种格式**:
   - 单条:`{"fields": {...}, "typecast"?: bool}` → `200 {"id": "rec…", "createdTime": "2026-11-24T08:00:00.000Z", "fields": {...}}`
@@ -292,8 +294,12 @@ OPTIONS /v0/*                          CORS 预检  无需 key
   - 批量是全部成功或全部失败:有一条无效就拒绝整个请求,与 Airtable 一致。
 - **列出**:`pageSize`(≤ 100,默认 100)、`offset`(上一页返回的不透明游标)、`fields[]`、`sort[0][field]` / `sort[0][direction]`;默认按创建时间升序(Airtable 不指定 view 时的默认顺序)。任何排序最后都以记录 `id` 作为同值时的次序(同一批记录的创建时间是同一毫秒)。无论按哪个字段排序,`offset` 都很短:只包含最后一条记录的 `id` 和排序参数的哈希,服务端再读回该记录的排序值。所以分页不会重复或漏掉记录,字段值也不会出现在 URL 或代理日志里。如果那条记录已被删除、排序参数变了,或者按字段排序时管理员改过那条记录(它的值已经不能标记上一页的结尾;哈希包含了记录最后一次修改的时间),返回 `422 LIST_RECORDS_ITERATOR_NOT_AVAILABLE`(Airtable 自己用于 offset 失效的错误),客户端从头重新列。响应 `{"records": [{"id", "createdTime", "fields"}], "offset"?}`;带 `X-TL-Test` 发送的记录也包含在内(Tables 页会分开显示)。`filterByFormula`、`view` 等不支持的参数返回 `422` 并提示改用 `/r/v1`,绝不悄悄忽略。列出请求和 `/r/v1` 受同样的保护(§5.1):独立的 `query_only` 连接、最多 4 个并发、5 秒后取消(`504`),以及读取 key 每分钟 120 次的限额(与 `/r/v1` 共用)。按字段排序会读整张表,由记录配额限定其规模。
 - **错误沿用 Airtable 的格式**,现有客户端的错误处理继续有效:`{"error": {"type": "...", "message": "..."}}`,包括 `401 AUTHENTICATION_REQUIRED`、`403 INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND`、`404 NOT_FOUND`(表不存在,且自动建表已关闭或表数已达上限)、`422 INVALID_REQUEST_UNKNOWN` / `UNKNOWN_FIELD_NAME` / `INVALID_VALUE_FOR_COLUMN` / `INVALID_RECORDS`、`429 RATE_LIMIT_REACHED`,请求体超过 2 MB 时 `413 INVALID_REQUEST_UNKNOWN`。有两种类型是 TelemetryLite 自己的:`422 RECORD_LIMIT_REACHED`(配额,§10.2)和 `422 IDEMPOTENCY_KEY_REUSED`(§10.4)。另外,写入队列满、或正在解析和排队等待写入的新建请求超过 32 MB 时 `503`(只认 `200` 的客户端本来就会暂存并重试)。
-- **不实现**:`PATCH` / `PUT`(更新和 `performUpsert`)、`DELETE`、`GET /{recordId}`、meta API;以同样的错误格式返回 `405` / `404`。经公开的写入 key 做更新会让任何人都能改别人的记录,所以 upsert 需要单独设计。
-- **CORS** 只开在 `/v0/*`:`Access-Control-Allow-Origin: *`,方法 `GET, POST`,请求头 `Authorization, Content-Type, Idempotency-Key, X-TL-User, X-TL-Session, X-TL-Test`,`Access-Control-Max-Age: 86400`。这些接口用 Bearer key 认证、不用 cookie,所以是安全的;`/api/*` 仍然不开 CORS。
+- **更新,沿用 Airtable 的格式**:`PATCH` 只改发来的字段,其余保留;`PUT` 还会清空客户端字段里没发来的那些(`admin_only` 字段保留,它们属于管理员)。值为 `null`(或空)的字段会被清空。单条:向 `/{recordId}` 发 `{"fields": {...}, "typecast"?}`,返回这条记录;批量:`{"records": [{"id", "fields"}], "typecast"?}`,返回 `{"records": [...]}`,整批成功或整批失败,最多 100 条。值的校验与新建相同,`required` 按更新后的记录检查,不能发 `admin_only` 字段,记录保留原来的 `createdTime`,增大的部分计入配额(让记录变小的更新总能通过)。id 不存在时返回 `404 NOT_FOUND`;更新从不建表。
+- **谁能更新**:持有公开写入 key 并知道记录 id 的一方。id 是随机的(`rec` + 14 个字符),只会返回给创建这条记录的客户端和读取 key,所以 id 相当于一个凭证。此外,带 `X-TL-User` 发送的记录绑定到这个用户:修改时不带相同的 `X-TL-User` 就返回 `403`。希望用户的记录不被其他持有 key 的人改动的客户端,应当发送 `X-TL-User`。
+- **Upsert**:批量 `PATCH` / `PUT` 里带 `performUpsert: {"fieldsToMergeOn": [1–3 个字段名]}`,记录可以不带 id。不带 id 的记录会更新**同一个 `X-TL-User`** 下合并字段值相同的那条记录,没有就新建(匹配到两条返回 `422`)。响应与 Airtable 一样多出 `createdRecords` 和 `updatedRecords`(id 列表)。Upsert 必须带 `X-TL-User`(否则 `422`):如果在全部记录里匹配,任何持有公开 key 的人猜中一个值就能覆盖别人的记录。同一批记录按顺序处理,所以后面的记录可以和同一请求里前面新建的记录合并。Upsert 可以像新建一样建表。
+- `Idempotency-Key` 只用于新建;更新和 upsert 发两次,结果的记录相同(§10.4)。
+- **不实现**:`DELETE`、`GET /{recordId}`、meta API;以同样的错误格式返回 `405` / `404`。
+- **CORS** 只开在 `/v0/*`:`Access-Control-Allow-Origin: *`,方法 `GET, POST, PATCH, PUT`,请求头 `Authorization, Content-Type, Idempotency-Key, X-TL-User, X-TL-Session, X-TL-Test`,`Access-Control-Max-Age: 86400`。这些接口用 Bearer key 认证、不用 cookie,所以是安全的;`/api/*` 仍然不开 CORS。
 - **请求体限制**同 §4.3(2 MB,接受 gzip)。
 
 ### 10.4 写入链路
@@ -312,31 +318,32 @@ OPTIONS /v0/*                          CORS 预检  无需 key
 
 ### 10.6 读取与管理界面
 
-- **管理界面**新增 **Tables** 页:表列表、记录表格(最新在前、分页,测试数据像事件一样默认隐藏)、按字段类型的汇总(number 和 rating:均值、每周趋势,rating 另有分布,0–10 时算 NPS;select 和 checkbox:占比;文本:少数几个值反复出现时(平台、版本)显示占比,否则显示最新条目;类型修改前写入的值只要能转换也计入,所以存成文本的 `"8"` 在字段改成 number 后照样算数)、编辑 `admin_only` 字段、字段定义和模式、名称、合并、保留期、删除表、导出 CSV(UTF-8 带 BOM;客户端文本若会被表格软件当公式执行,前面加 `'`)。
-- **读取 API**:`GET /r/v1/` 列出表及其字段,并指向 `/v0` 用于列出记录。之后 `/r/v1/query` 增加 `source=records`(例如按周统计 `avg(fields.Rating)`),以及从记录关联到同一批用户的事件。
-- **Agent 提示词**:集成提示词增加一小节「收集反馈 / 问卷」,附 Swift、Kotlin 和浏览器 `fetch` 示例;分析提示词提到这些表。
+- **管理界面**新增 **Tables** 页:表列表、记录表格(最新在前、分页,测试数据像事件一样默认隐藏;可按一个字段筛选:文本包含该值,数字或选项等于该值,勾选框勾选与否;点汇总里的占比会打开对应的记录;显示记录的用户,点击打开这个用户的事件)、按字段类型的汇总(number 和 rating:均值、每周趋势,rating 另有分布,0–10 时算 NPS;select 和 checkbox:占比;文本:少数几个值反复出现时(平台、版本)显示占比,否则显示最新条目;类型修改前写入的值只要能转换也计入,所以存成文本的 `"8"` 在字段改成 number 后照样算数)、编辑 `admin_only` 字段、字段定义和模式、名称、合并、保留期、删除表、导出 CSV(UTF-8 带 BOM;客户端文本若会被表格软件当公式执行,前面加 `'`)。
+- **读取 API**([docs/READ_API.zh-CN.md](docs/READ_API.zh-CN.md)):`GET /r/v1/` 列出表(id、名称、字段及类型、记录数)。`GET /r/v1/records?table=…` 返回记录,每个字段一列(`where=fields.<字段>:<值>` 规则与表格筛选相同,另有 `user`、`country`、`city`;游标翻页;支持 csv 和 md)。`GET /r/v1/query?table=…` 对记录做聚合:`records`、`users`,数字或评分的 `avg` / `min` / `max`,0–10 评分的 `nps`;可按 `fields.<字段>`(多选的每个选项各算一次)、`user`、`country`、`city` 或 `test` 分组,可按时间分桶。不带 `days` 或 `since` 时覆盖全部记录。与事件的关联靠用户:记录和事件都把 `user` 显示为用户哈希的前 12 个字符,事件同样支持 `where=user:<用户>` 和 `group_by=user`。
+- **Agent 提示词**:集成提示词有一步处理反馈、评分和问卷,只在项目已经往 Airtable 发记录(这时只改 base URL 和 token)或用户要求时才做(附 Swift 示例;Kotlin 和网页发同样的请求);它要求用 `X-TL-User` 带上遥测的用户 id。分析提示词提到反馈;其余由 `/r/v1/` 说明。
 
 ### 10.7 迁移现有的 Airtable 客户端
 
-只有只用到 §10.3 所提供功能的客户端才能不改代码迁移:`POST` 新建(单条或批量、`typecast`)和带 `pageSize`、`offset`、`fields[]`、`sort` 的 `GET` 列出。更新、upsert、删除或读取单条记录、使用 meta API、或者列出时用 `filterByFormula` / `view` 的客户端,会收到 `405` / `404` / `422`,必须先改造(列出的场景:分页读全量后在客户端筛选,或改用 `/r/v1`)。
+只有只用到 §10.3 所提供功能的客户端才能不改代码迁移:`POST` 新建(单条或批量、`typecast`)、带 `pageSize`、`offset`、`fields[]`、`sort` 的 `GET` 列出,以及 `PATCH` / `PUT` 更新。upsert 还需要加上 `X-TL-User` 请求头。删除或读取单条记录、使用 meta API、或者列出时用 `filterByFormula` / `view` 的客户端,会收到 `405` / `404` / `422`,必须先改造(列出的场景:分页读全量后在客户端筛选,或改用 `/r/v1`)。
 
 1. 把服务器地址从 `https://api.airtable.com` 换成本服务,路径保持不变(`/v0/{base}/{table}`)。
 2. 替换 Airtable 令牌:只写令牌换成写入 key,读取令牌换成读取 key。用同一个令牌既新建又列出的客户端需要两把 key,按调用分别使用:写入 key 是公开的,永远不能读(§10.3)。
 3. 如果不同客户端分别用 `tbl…` id 和表名访问同一张表,把第二种写法加为同一张表的名字(§10.3)。
 4. 可选:在界面里把需要校验的字段(比如 1–5 的评分)设成对应类型,或把表切到 strict;会重试的客户端带上 `Idempotency-Key`。
 
-Airtable 里已有的数据不会自动复制;以后可以写一个一次性导入脚本(用 Airtable 读取令牌读,经管理 API 写)。
+Airtable 里已有的数据用 `scripts/import_airtable.py`(只用标准库)复制:它用 Airtable token 读取一张表,经管理 API 写入(`POST /api/apps/{id}/import`,每次最多 100 条)。这个接口和客户端写入一样校验(带 `typecast`),可以建表、可以写 `admin_only` 字段,计入配额,并保留每条记录的 `rec…` id 和 `createdTime`(`source = 'import'`);记录 id 在整个服务器上唯一,所以同一份数据导入另一张表时,改用由原 id 和目标表派生的 id。已经导入过目标表的记录会跳过,所以可以再次运行,只补上新增的记录。Airtable 以对象返回的值转成文本(附件取 URL,协作者取姓名或邮箱);字符串列表(选项、关联记录)保持为列表。
 
 回归测试(`scripts/regress.py`)必须覆盖以下内容,作为 M1 发布的前提:真实客户端用到的请求格式,iOS / Android 的单条反馈、网页问卷带 `typecast` 的批量提交、分页列出、各种错误格式、CORS 预检,以及写入 key 既不能列出记录、也访问不了 `/r/v1`。还包括:两个 base 里的同名表保持独立、加别名后一张表可用两个名字访问、带相同 `Idempotency-Key` 的重试只存一次(同一 key 配上别的请求体、表或 `X-TL-User` 则拒绝)、关闭自动建表、`GET` 不存在的表不会建任何东西、缺少 `required` 字段时整批拒绝、同一批创建的 100 条记录以 `pageSize=10` 分页无重复无遗漏、名字永远解析不到其他 App 的表、上限与自动建表设置重启后仍然有效、锁定的表拒绝垃圾字段而正常提交照常成功、管理员编辑计入配额、配额拒绝写入。
 
 ### 10.8 代码结构与里程碑
 
-新增 `src/records.rs`(`/v0` 处理、校验、Airtable 错误映射、CORS);写线程和迁移在 `src/db.rs`;管理接口在 `src/admin.rs`;Tables 页在 `web/index.html`。
+新增 `src/records.rs`(`/v0` 处理、校验、Airtable 错误映射、CORS);写线程和迁移在 `src/db.rs`;管理接口在 `src/admin.rs`;`/r/v1/records` 和 `/r/v1/query?table=` 在 `src/read/records.rs`;Tables 页在 `web/index.html`;导入在 `scripts/import_airtable.py`。
 
 1. **M1**(已实现):schema v3,`POST` / `GET /v0`,open 模式与锁定表(strict),`required`,`X-TL-*` 请求头,CORS,提交后确认的写入,`Idempotency-Key`,限流,配额与自动建表开关,带锁定操作的只读 Tables 页,回归测试。
 2. **M2**(已实现):编辑字段定义(类型、选项、删除),`admin_only` 字段(管理员只能改这类字段,客户端发来的内容永不修改),表名与合并(以目标表的字段定义为准,只有另一张表才有的字段会被加进来;一张表至少保留一个名称),删除表,按字段汇总,CSV 导出,记录保留期。记录表格按字段值筛选移到 M3。
-3. **M3**:与事件关联(并显示记录的用户),记录表格按字段值筛选,`/r/v1` 支持,双语的 agent 提示词和文档,导入脚本。
-4. **以后**:附件(截图)、托管的问卷页、客户端更新与 upsert、用户可见的回复。
+3. **M3**(已实现):显示记录的用户并关联到这个用户的事件(记录表格、事件页、`/r/v1` 里的 `user`),记录表格按字段值筛选,`/r/v1/records` 和 `/r/v1/query?table=`,双语的 agent 提示词和文档,导入脚本。
+4. **更新**(已实现):客户端用写入 key 按 id `PATCH` / `PUT` 记录,以及 `performUpsert`(§10.3)。
+5. **以后**:附件(截图)、托管的问卷页、用户可见的回复。
 
 ## 11. 暂未实现 / 有意跳过
 

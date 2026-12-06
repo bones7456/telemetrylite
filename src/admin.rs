@@ -11,7 +11,7 @@ use axum::{
     routing::{delete, get, patch, post, put},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, ToSql, types::ValueRef};
+use rusqlite::{Connection, ToSql, types::{Value as SqlValue, ValueRef}};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{collections::HashMap, sync::Arc};
@@ -99,6 +99,7 @@ pub fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/apps/{id}/errors", get(errors))
         .route("/api/apps/{id}/events", get(events))
         .route("/api/apps/{id}/tables", get(tables_list))
+        .route("/api/apps/{id}/import", post(records_import))
         .route("/api/apps/{id}/tables/{tid}", patch(table_update).delete(table_delete))
         .route("/api/apps/{id}/tables/{tid}/records", get(table_records))
         .route("/api/apps/{id}/tables/{tid}/records/{rid}", patch(record_edit))
@@ -423,11 +424,14 @@ async fn events(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<St
     let before = p.get("before").and_then(|b| b.parse::<i64>().ok());
     let limit: i64 = p.get("limit").and_then(|l| l.parse().ok()).unwrap_or(100).clamp(1, 500);
     let os = platform(&p);
+    // One user's events (a hash or its first characters), e.g. from a record in the Tables page.
+    let user = p.get("user").filter(|u| !u.is_empty() && u.len() <= 64 && u.bytes().all(|b| b.is_ascii_hexdigit())).map(|u| u.to_ascii_lowercase());
     let rows = with_db(&st, move |c| q(c,
         "SELECT id, ts, type, user_hash, session_id, float_value, is_test, app_version, os, os_version,
                 device_model, locale, country, city, payload
          FROM signal WHERE app_id=?1 AND (?2 IS NULL OR type=?2) AND (?3 IS NULL OR id<?3) AND (?5 IS NULL OR os = ?5)
-         ORDER BY id DESC LIMIT ?4", &[&id, &kind, &before, &limit, &os])).await?;
+           AND (?6 IS NULL OR substr(user_hash, 1, length(?6)) = ?6)
+         ORDER BY id DESC LIMIT ?4", &[&id, &kind, &before, &limit, &os, &user])).await?;
     Ok(Json(Value::Array(rows)))
 }
 
@@ -495,16 +499,37 @@ async fn table_update(State(st): S, Path((id, tid)): Path<(String, String)>, Jso
 }
 
 /// Newest first, 100 per page; `before=<created_at>.<id>` continues after the last row of the previous page.
-async fn table_records(State(st): S, Path((id, tid)): Path<(String, String)>, Query(p): Query<HashMap<String, String>>) -> R {
+/// Newest first, 100 per page. Optional filters: `field` + `value` (see `records::field_match`) and `user` (a user
+/// hash or its first characters, as shown in the grid).
+async fn table_records(State(st): S, Path((id, tid)): Path<(String, String)>, Query(p): Query<HashMap<String, String>>) -> RR {
     let test: i64 = p.get("test").and_then(|v| v.parse().ok()).unwrap_or(0);
     let before = p.get("before").and_then(|v| v.split_once('.')).and_then(|(ts, rid)| Some((ts.parse::<i64>().ok()?, rid.to_string())));
-    let rows = with_db(&st, move |c| {
-        let base = "SELECT r.id, r.created_at, r.is_test, r.country, r.city, r.fields FROM record r JOIN record_table t ON t.id = r.table_id
-                    WHERE r.table_id = ? AND t.app_id = ? AND r.is_test = ?";
-        match before {
-            Some((ts, rid)) => q(c, &format!("{base} AND (r.created_at, r.id) < (?, ?) ORDER BY r.created_at DESC, r.id DESC LIMIT 100"), &[&tid, &id, &test, &ts, &rid]),
-            None => q(c, &format!("{base} ORDER BY r.created_at DESC, r.id DESC LIMIT 100"), &[&tid, &id, &test]),
+    let field = p.get("field").filter(|f| !f.is_empty()).cloned();
+    let value = p.get("value").cloned().unwrap_or_default();
+    let user = p.get("user").filter(|u| !u.is_empty()).cloned();
+    if user.as_ref().is_some_and(|u| u.len() > 64 || !u.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "user is a user hash (hex)" }))).into_response());
+    }
+    let rows = records_op(&st, move |c| {
+        let defs = records::table_defs(c, &id, &tid)?;
+        let mut sql = String::from("SELECT id, created_at, is_test, user_hash, session_id, country, city, fields FROM record WHERE table_id = ? AND is_test = ?");
+        let mut args: Vec<SqlValue> = vec![tid.into(), test.into()];
+        if let Some(f) = field {
+            let (cond, a) = records::field_match(&defs, "fields", &f, &value).map_err(records::AdminErr::Bad)?;
+            sql += &format!(" AND {cond}");
+            args.extend(a);
         }
+        if let Some(u) = user {
+            sql += " AND substr(user_hash, 1, ?) = ?";
+            args.extend([SqlValue::Integer(u.len() as i64), SqlValue::Text(u.to_ascii_lowercase())]);
+        }
+        if let Some((ts, rid)) = before {
+            sql += " AND (created_at, id) < (?, ?)";
+            args.extend([SqlValue::Integer(ts), SqlValue::Text(rid)]);
+        }
+        sql += " ORDER BY created_at DESC, id DESC LIMIT 100";
+        let refs: Vec<&dyn ToSql> = args.iter().map(|a| a as &dyn ToSql).collect();
+        Ok(q(c, &sql, &refs)?)
     }).await?;
     Ok(Json(Value::Array(json_cols(rows, &["fields"]))))
 }
@@ -532,6 +557,26 @@ async fn records_read<T: Send + 'static>(st: &Arc<AppState>, f: impl FnOnce(&Con
     let path = st.db_path.clone();
     let r = tokio::task::spawn_blocking(move || f(&crate::db::open(&path)?)).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     r.map_err(admin_err)
+}
+
+#[derive(Deserialize)]
+struct ImportBody {
+    base_id: String,
+    table: String,
+    records: Vec<records::ImportRecord>,
+}
+
+/// Imports records from another service (scripts/import_airtable.py), keeping their ids and creation times.
+async fn records_import(State(st): S, Path(id): Path<String>, Json(b): Json<ImportBody>) -> RR {
+    let st = st.clone();
+    let exists = with_db(&st, { let id = id.clone(); move |c| Ok(!q(c, "SELECT 1 FROM app WHERE id=?", &[&id])?.is_empty()) }).await.map_err(IntoResponse::into_response)?;
+    if !exists {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    let r = tokio::task::spawn_blocking(move || records::import(&mut st.db.lock().unwrap(), &id, &b.base_id, &b.table, b.records))
+        .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    let (stored, skipped) = r.map_err(admin_err)?;
+    Ok(Json(json!({ "stored": stored, "skipped": skipped })))
 }
 
 async fn table_delete(State(st): S, Path((id, tid)): Path<(String, String)>) -> RR {
