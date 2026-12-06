@@ -360,6 +360,8 @@ const h = (tag, props, ...kids) => {
   for (const c of kids.flat()) if (c != null && c !== false) e.append(c.nodeType ? c : String(c));
   return e;
 };
+// replaceChildren for lists built with `cond ? el : null`: the DOM method would show a null as the text "null".
+const fill = (el, ...kids) => el.replaceChildren(...kids.flat().filter(c => c != null && c !== false));
 const api = async (method, path, body) => {
   const r = await fetch('/api' + path, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
   if (r.status === 401 && path !== '/login') { location.hash = '#/login'; throw new Error('unauth'); }
@@ -744,7 +746,7 @@ async function tablesView(app, tid, sub) {
     const { tables, usage: u } = await api('GET', `/apps/${app.id}/tables`);
     const setMode = async (tb, mode) => { await api('PATCH', `/apps/${app.id}/tables/${tb.id}`, { mode }); await update(); };
     const sample = `curl -X POST "${location.origin}/v0/main/Feedback" \\\n  -H "Authorization: Bearer <WRITE_KEY>" -H "Content-Type: application/json" \\\n  -d '{"fields": {"Rating": 5, "Comment": "Great app"}}'`;
-    content.replaceChildren(
+    fill(content,
       h('div', { class: 'mute', style: 'margin-bottom:12px' }, t('tablesUsage', u.records, u.record_limit, MB(u.bytes), Math.round(u.record_bytes_limit / 1048576))),
       tables.length ? h('div', { class: 'card', style: 'overflow:auto' }, h('table', {},
         h('thead', {}, h('tr', {}, ['colTable', 'colFields'].map(x => h('th', {}, t(x))), h('th', { class: 'num' }, t('colRecords')), h('th', {}, t('colLast')), h('th', {}, t('colStructure')))),
@@ -931,7 +933,7 @@ async function tableManage(app, tb, base, test, body) {
   const days = h('input', { type: 'number', min: 0, value: tb.retention_days || 0, style: 'width:90px' });
   const saveDays = h('button', { class: 'p', onclick: () => act(saveDays, () => api('PATCH', base, { retention_days: +days.value })) }, t('save'));
   const delBtn = h('button', { class: 'd', onclick: async () => { if (confirm(t('deleteTableConfirm', tableName(tb), tb.record_count))) { await api('DELETE', base); location.hash = `#/app/${app.id}/tables`; } } }, t('deleteTable'));
-  body.replaceChildren(msg,
+  fill(body, msg,
     h('div', { class: 'card' }, h('h3', {}, t('namesTitle')),
       h('div', {}, tb.names.map(n => h('div', {}, `${n.base_id} / ${n.name} `, tb.names.length > 1
         ? h('a', { class: 'mute', onclick: e => act(e.currentTarget, () => api('DELETE', `${base}/names?base_id=${encodeURIComponent(n.base_id)}&name=${encodeURIComponent(n.name)}`)) }, t('remove')) : null))),
