@@ -19,7 +19,7 @@ main:has(.wide){max-width:min(1800px,100%)}
 body:has(.wide) header{padding-inline:16px}
 .kvs{display:flex;flex-wrap:wrap;gap:0 16px}.kvs>div{white-space:nowrap}.kvs>details{flex-basis:100%}
 td.nw{white-space:nowrap}
-.uc{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:8px;vertical-align:-2px}
+.uc{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:8px;vertical-align:-2px}a.uc{cursor:pointer}.utz{font-size:12px;margin-left:22px}.uchip{margin-left:25px} /* under the table's squares: card border 1 + padding 16 + cell padding 8 */
 td.rec{white-space:pre-wrap;word-break:break-word;max-width:420px;vertical-align:top}
 footer{text-align:center;color:var(--mute);font-size:12px;padding:24px}
 h2{margin:0 0 16px;font-size:20px}h3{margin:0 0 12px;font-size:15px;font-weight:600}
@@ -186,7 +186,7 @@ Steps:
     modeOpen: 'Open', modeStrict: 'Locked', lock: 'Lock structure', unlock: 'Unlock',
     lockHint: 'Open: anyone with the write key can add fields. Lock the table once real data has arrived.',
     backToTables: '← All tables', titlePh: 'Display name', noRecords: 'No records',
-    colUser: 'User', userEventsTip: "This user's events (the same user as in the app's telemetry, when the client sends X-TL-User)", onlyUser: u => `Only user ${u}`,
+    colUser: 'User', userEventsTip: "This user's events (the same user as in the app's telemetry, when the client sends X-TL-User)", onlyUser: u => `Only user ${u}`, ucOnly: 'Click to show only this user', ucAll: 'Click to show all users', tzSdk: 'reported by the SDK', tzGuess: 'guessed from the country/city',
     filterField: 'Filter by field…', filterContains: 'contains… (Enter)', filterEquals: 'equals… (Enter)', unchecked: 'not checked', clearFilter: 'Clear',
     recordsTitle: 'Records (surveys, ratings, feedback)', autoCreate: 'Create a table on its first record',
     recordLimit: 'Record limit', bytesLimit: 'Storage limit', mbUnit: 'MB',
@@ -316,7 +316,7 @@ Steps:
     modeOpen: '开放', modeStrict: '已锁定', lock: '锁定结构', unlock: '解锁',
     lockHint: '开放:持有写入 key 的任何人都能新增字段。真实数据进来后请锁定。',
     backToTables: '← 全部表', titlePh: '显示名称', noRecords: '没有记录',
-    colUser: '用户', userEventsTip: '这个用户的事件(客户端发了 X-TL-User 时,和遥测里是同一个用户)', onlyUser: u => `只看用户 ${u}`,
+    colUser: '用户', userEventsTip: '这个用户的事件(客户端发了 X-TL-User 时,和遥测里是同一个用户)', onlyUser: u => `只看用户 ${u}`, ucOnly: '点击只看此用户', ucAll: '点击显示全部用户', tzSdk: 'SDK 上报', tzGuess: '按国家/城市推断',
     filterField: '按字段筛选…', filterContains: '包含…(回车)', filterEquals: '等于…(回车)', unchecked: '未勾选', clearFilter: '清除',
     recordsTitle: '记录(问卷、评分、反馈)', autoCreate: '收到第一条记录时自动建表',
     recordLimit: '记录上限', bytesLimit: '存储上限', mbUnit: 'MB',
@@ -711,6 +711,50 @@ function params(json) {
 // A user's colour, derived from their hash so all of one user's events share it.
 const userColor = hash => `hsl(${parseInt(hash.slice(0, 6), 16) % 360} ${55 + parseInt(hash[6], 16) % 3 * 10}% ${45 + parseInt(hash[7], 16) % 3 * 8}%)`;
 
+// The user's own clock, under each event's time. The zone comes from the SDK's Device.timeZone (an IANA name from Android,
+// whole hours such as "UTC+5" or "UTC--5" from iOS), else is guessed from the country (one zone) or the city (a zone's own city).
+// Country -> IANA zones, from tzdata 2026f zone.tab.
+const ZONES = Object.fromEntries('AD:Europe/Andorra AE:Asia/Dubai AF:Asia/Kabul AG:America/Antigua AI:America/Anguilla AL:Europe/Tirane AM:Asia/Yerevan AO:Africa/Luanda AQ:Antarctica/McMurdo,Antarctica/Casey,Antarctica/Davis,Antarctica/DumontDUrville,Antarctica/Mawson,Antarctica/Palmer,Antarctica/Rothera,Antarctica/Syowa,Antarctica/Troll,Antarctica/Vostok AR:America/Argentina/Buenos_Aires,America/Argentina/Cordoba,America/Argentina/Salta,America/Argentina/Jujuy,America/Argentina/Tucuman,America/Argentina/Catamarca,America/Argentina/La_Rioja,America/Argentina/San_Juan,America/Argentina/Mendoza,America/Argentina/San_Luis,America/Argentina/Rio_Gallegos,America/Argentina/Ushuaia AS:Pacific/Pago_Pago AT:Europe/Vienna AU:Australia/Lord_Howe,Antarctica/Macquarie,Australia/Hobart,Australia/Melbourne,Australia/Sydney,Australia/Broken_Hill,Australia/Brisbane,Australia/Lindeman,Australia/Adelaide,Australia/Darwin,Australia/Perth,Australia/Eucla AW:America/Aruba AX:Europe/Mariehamn AZ:Asia/Baku BA:Europe/Sarajevo BB:America/Barbados BD:Asia/Dhaka BE:Europe/Brussels BF:Africa/Ouagadougou BG:Europe/Sofia BH:Asia/Bahrain BI:Africa/Bujumbura BJ:Africa/Porto-Novo BL:America/St_Barthelemy BM:Atlantic/Bermuda BN:Asia/Brunei BO:America/La_Paz BQ:America/Kralendijk BR:America/Noronha,America/Belem,America/Fortaleza,America/Recife,America/Araguaina,America/Maceio,America/Bahia,America/Sao_Paulo,America/Campo_Grande,America/Cuiaba,America/Santarem,America/Porto_Velho,America/Boa_Vista,America/Manaus,America/Eirunepe,America/Rio_Branco BS:America/Nassau BT:Asia/Thimphu BW:Africa/Gaborone BY:Europe/Minsk BZ:America/Belize CA:America/St_Johns,America/Halifax,America/Glace_Bay,America/Moncton,America/Goose_Bay,America/Blanc-Sablon,America/Toronto,America/Iqaluit,America/Atikokan,America/Winnipeg,America/Resolute,America/Rankin_Inlet,America/Regina,America/Swift_Current,America/Edmonton,America/Cambridge_Bay,America/Inuvik,America/Vancouver,America/Creston,America/Dawson_Creek,America/Fort_Nelson,America/Whitehorse,America/Dawson CC:Indian/Cocos CD:Africa/Kinshasa,Africa/Lubumbashi CF:Africa/Bangui CG:Africa/Brazzaville CH:Europe/Zurich CI:Africa/Abidjan CK:Pacific/Rarotonga CL:America/Santiago,America/Coyhaique,America/Punta_Arenas,Pacific/Easter CM:Africa/Douala CN:Asia/Shanghai,Asia/Urumqi CO:America/Bogota CR:America/Costa_Rica CU:America/Havana CV:Atlantic/Cape_Verde CW:America/Curacao CX:Indian/Christmas CY:Asia/Nicosia,Asia/Famagusta CZ:Europe/Prague DE:Europe/Berlin,Europe/Busingen DJ:Africa/Djibouti DK:Europe/Copenhagen DM:America/Dominica DO:America/Santo_Domingo DZ:Africa/Algiers EC:America/Guayaquil,Pacific/Galapagos EE:Europe/Tallinn EG:Africa/Cairo EH:Africa/El_Aaiun ER:Africa/Asmara ES:Europe/Madrid,Africa/Ceuta,Atlantic/Canary ET:Africa/Addis_Ababa FI:Europe/Helsinki FJ:Pacific/Fiji FK:Atlantic/Stanley FM:Pacific/Chuuk,Pacific/Pohnpei,Pacific/Kosrae FO:Atlantic/Faroe FR:Europe/Paris GA:Africa/Libreville GB:Europe/London GD:America/Grenada GE:Asia/Tbilisi GF:America/Cayenne GG:Europe/Guernsey GH:Africa/Accra GI:Europe/Gibraltar GL:America/Nuuk,America/Danmarkshavn,America/Scoresbysund,America/Thule GM:Africa/Banjul GN:Africa/Conakry GP:America/Guadeloupe GQ:Africa/Malabo GR:Europe/Athens GS:Atlantic/South_Georgia GT:America/Guatemala GU:Pacific/Guam GW:Africa/Bissau GY:America/Guyana HK:Asia/Hong_Kong HN:America/Tegucigalpa HR:Europe/Zagreb HT:America/Port-au-Prince HU:Europe/Budapest ID:Asia/Jakarta,Asia/Pontianak,Asia/Makassar,Asia/Jayapura IE:Europe/Dublin IL:Asia/Jerusalem IM:Europe/Isle_of_Man IN:Asia/Kolkata IO:Indian/Chagos IQ:Asia/Baghdad IR:Asia/Tehran IS:Atlantic/Reykjavik IT:Europe/Rome JE:Europe/Jersey JM:America/Jamaica JO:Asia/Amman JP:Asia/Tokyo KE:Africa/Nairobi KG:Asia/Bishkek KH:Asia/Phnom_Penh KI:Pacific/Tarawa,Pacific/Kanton,Pacific/Kiritimati KM:Indian/Comoro KN:America/St_Kitts KP:Asia/Pyongyang KR:Asia/Seoul KW:Asia/Kuwait KY:America/Cayman KZ:Asia/Almaty,Asia/Qyzylorda,Asia/Qostanay,Asia/Aqtobe,Asia/Aqtau,Asia/Atyrau,Asia/Oral LA:Asia/Vientiane LB:Asia/Beirut LC:America/St_Lucia LI:Europe/Vaduz LK:Asia/Colombo LR:Africa/Monrovia LS:Africa/Maseru LT:Europe/Vilnius LU:Europe/Luxembourg LV:Europe/Riga LY:Africa/Tripoli MA:Africa/Casablanca MC:Europe/Monaco MD:Europe/Chisinau ME:Europe/Podgorica MF:America/Marigot MG:Indian/Antananarivo MH:Pacific/Majuro,Pacific/Kwajalein MK:Europe/Skopje ML:Africa/Bamako MM:Asia/Yangon MN:Asia/Ulaanbaatar,Asia/Hovd MO:Asia/Macau MP:Pacific/Saipan MQ:America/Martinique MR:Africa/Nouakchott MS:America/Montserrat MT:Europe/Malta MU:Indian/Mauritius MV:Indian/Maldives MW:Africa/Blantyre MX:America/Mexico_City,America/Cancun,America/Merida,America/Monterrey,America/Matamoros,America/Chihuahua,America/Ciudad_Juarez,America/Ojinaga,America/Mazatlan,America/Bahia_Banderas,America/Hermosillo,America/Tijuana MY:Asia/Kuala_Lumpur,Asia/Kuching MZ:Africa/Maputo NA:Africa/Windhoek NC:Pacific/Noumea NE:Africa/Niamey NF:Pacific/Norfolk NG:Africa/Lagos NI:America/Managua NL:Europe/Amsterdam NO:Europe/Oslo NP:Asia/Kathmandu NR:Pacific/Nauru NU:Pacific/Niue NZ:Pacific/Auckland,Pacific/Chatham OM:Asia/Muscat PA:America/Panama PE:America/Lima PF:Pacific/Tahiti,Pacific/Marquesas,Pacific/Gambier PG:Pacific/Port_Moresby,Pacific/Bougainville PH:Asia/Manila PK:Asia/Karachi PL:Europe/Warsaw PM:America/Miquelon PN:Pacific/Pitcairn PR:America/Puerto_Rico PS:Asia/Gaza,Asia/Hebron PT:Europe/Lisbon,Atlantic/Madeira,Atlantic/Azores PW:Pacific/Palau PY:America/Asuncion QA:Asia/Qatar RE:Indian/Reunion RO:Europe/Bucharest RS:Europe/Belgrade RU:Europe/Kaliningrad,Europe/Moscow,Europe/Kirov,Europe/Volgograd,Europe/Astrakhan,Europe/Saratov,Europe/Ulyanovsk,Europe/Samara,Asia/Yekaterinburg,Asia/Omsk,Asia/Novosibirsk,Asia/Barnaul,Asia/Tomsk,Asia/Novokuznetsk,Asia/Krasnoyarsk,Asia/Irkutsk,Asia/Chita,Asia/Yakutsk,Asia/Khandyga,Asia/Vladivostok,Asia/Ust-Nera,Asia/Magadan,Asia/Sakhalin,Asia/Srednekolymsk,Asia/Kamchatka,Asia/Anadyr RW:Africa/Kigali SA:Asia/Riyadh SB:Pacific/Guadalcanal SC:Indian/Mahe SD:Africa/Khartoum SE:Europe/Stockholm SG:Asia/Singapore SH:Atlantic/St_Helena SI:Europe/Ljubljana SJ:Arctic/Longyearbyen SK:Europe/Bratislava SL:Africa/Freetown SM:Europe/San_Marino SN:Africa/Dakar SO:Africa/Mogadishu SR:America/Paramaribo SS:Africa/Juba ST:Africa/Sao_Tome SV:America/El_Salvador SX:America/Lower_Princes SY:Asia/Damascus SZ:Africa/Mbabane TC:America/Grand_Turk TD:Africa/Ndjamena TF:Indian/Kerguelen TG:Africa/Lome TH:Asia/Bangkok TJ:Asia/Dushanbe TK:Pacific/Fakaofo TL:Asia/Dili TM:Asia/Ashgabat TN:Africa/Tunis TO:Pacific/Tongatapu TR:Europe/Istanbul TT:America/Port_of_Spain TV:Pacific/Funafuti TW:Asia/Taipei TZ:Africa/Dar_es_Salaam UA:Europe/Simferopol,Europe/Kyiv UG:Africa/Kampala UM:Pacific/Midway,Pacific/Wake US:America/New_York,America/Detroit,America/Kentucky/Louisville,America/Kentucky/Monticello,America/Indiana/Indianapolis,America/Indiana/Vincennes,America/Indiana/Winamac,America/Indiana/Marengo,America/Indiana/Petersburg,America/Indiana/Vevay,America/Chicago,America/Indiana/Tell_City,America/Indiana/Knox,America/Menominee,America/North_Dakota/Center,America/North_Dakota/New_Salem,America/North_Dakota/Beulah,America/Denver,America/Boise,America/Phoenix,America/Los_Angeles,America/Anchorage,America/Juneau,America/Sitka,America/Metlakatla,America/Yakutat,America/Nome,America/Adak,Pacific/Honolulu UY:America/Montevideo UZ:Asia/Samarkand,Asia/Tashkent VA:Europe/Vatican VC:America/St_Vincent VE:America/Caracas VG:America/Tortola VI:America/St_Thomas VN:Asia/Ho_Chi_Minh VU:Pacific/Efate WF:Pacific/Wallis WS:Pacific/Apia YE:Asia/Aden YT:Indian/Mayotte ZA:Africa/Johannesburg ZM:Africa/Lusaka ZW:Africa/Harare'.split(' ').map(x => { const [c, z] = x.split(':'); return [c, z.split(',')]; }));
+const offFmt = {};
+// Minutes east of UTC of an IANA zone at ts, or null for an unknown zone.
+const zoneOffset = (zone, ts) => {
+  try {
+    offFmt[zone] ||= new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'longOffset' });
+    const m = offFmt[zone].formatToParts(ts).find(p => p.type === 'timeZoneName').value.match(/([+\-−])(\d\d):(\d\d)/);
+    return m ? (m[1] === '+' ? 1 : -1) * (m[2] * 60 + +m[3]) : 0;
+  } catch { return null; }
+};
+const plain = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+// { off: minutes east of UTC, zone?, guess? } or null.
+function userZone(r) {
+  let tz; try { tz = String(JSON.parse(r.payload)['TelemetryDeck.Device.timeZone'] ?? '').trim(); } catch {}
+  const zones = ZONES[r.country] || [];
+  if (tz?.includes('/')) { const off = zoneOffset(tz, r.ts); if (off != null) return { off, zone: tz }; }
+  const m = tz && tz.match(/^(?:UTC|GMT)?\s*([+-]*)\s*(?:(\d{1,2})(?::?(\d\d))?)?$/i);
+  if (m) {
+    const off = (m[1].includes('-') ? -1 : 1) * ((m[2] || 0) * 60 + +(m[3] || 0));
+    // Whole hours only: a zone of the user's country with that hour gives the minutes (India sends "UTC+5" for +5:30).
+    if (!m[3]) {
+      const c = zones.map(zone => ({ zone, off: zoneOffset(zone, r.ts) })).filter(z => z.off != null && Math.trunc(z.off / 60) === off / 60);
+      if (c.length && c.every(z => z.off === c[0].off)) return { off: c[0].off, zone: c.length === 1 ? c[0].zone : null };
+    }
+    return { off };
+  }
+  const city = r.city && plain(cityName(r.city));
+  const zone = zones.length === 1 ? zones[0] : city && zones.find(z => plain(z.split('/').pop().replace(/_/g, ' ')) === city);
+  const off = zone ? zoneOffset(zone, r.ts) : null;
+  return off == null ? null : { off, zone, guess: true };
+}
+const offLabel = off => { const a = Math.abs(off); return off ? `UTC${off < 0 ? '−' : '+'}${Math.trunc(a / 60)}${a % 60 ? ':' + String(a % 60).padStart(2, '0') : ''}` : 'UTC'; };
+function userTime(r) {
+  const z = userZone(r);
+  if (!z) return null;
+  const d = new Date(r.ts + z.off * 60000), here = new Date(r.ts), utc = { timeZone: 'UTC' };
+  const sameDay = d.getUTCFullYear() === here.getFullYear() && d.getUTCMonth() === here.getMonth() && d.getUTCDate() === here.getDate();
+  return h('div', { class: 'mute utz', title: `${z.zone || offLabel(z.off)} (${t(z.guess ? 'tzGuess' : 'tzSdk')})` }, (z.guess ? '≈ ' : '')
+    + (sameDay ? '' : d.toLocaleDateString(loc(), { ...utc, month: '2-digit', day: '2-digit' }) + ' ') + d.toLocaleTimeString(loc(), utc) + ' · ' + offLabel(z.off));
+}
+
 async function eventsView(app) {
   let kind = '', user = '', rows = [], seq = 0, timer;
   try { kind = sessionStorage.getItem('evfilter') || ''; sessionStorage.removeItem('evfilter'); user = sessionStorage.getItem('evuser') || ''; sessionStorage.removeItem('evuser'); } catch {}
@@ -725,7 +769,8 @@ async function eventsView(app) {
     if (reset) { rows = []; tbody.replaceChildren(); }
     rows.push(...page);
     for (const r of page) tbody.append(h('tr', {},
-      h('td', { class: 'nw' }, h('i', { class: 'uc', title: r.user_hash || null, style: r.user_hash ? `background:${userColor(r.user_hash)}` : null }), when(r.ts), r.is_test ? ' 🧪' : ''), h('td', { class: 'nw' }, r.type),
+      h('td', { class: 'nw' }, r.user_hash ? h('a', { class: 'uc', title: `${r.user_hash}\n${t(user ? 'ucAll' : 'ucOnly')}`, style: `background:${userColor(r.user_hash)}`,
+        onclick: () => setUser(user ? '' : r.user_hash) }) : h('i', { class: 'uc' }), when(r.ts), r.is_test ? ' 🧪' : '', userTime(r)), h('td', { class: 'nw' }, r.type),
       h('td', { class: 'mute' }, [r.app_version, osLabel(r), r.device_model, r.country && [countryName(r.country), cityName(r.city)].filter(Boolean).join(' / ')].filter(Boolean).join(' · ')),
       h('td', { class: 'm' }, r.payload === '{}' ? '' : params(r.payload))));
     more.style.display = page.length < 100 ? 'none' : '';
@@ -735,8 +780,13 @@ async function eventsView(app) {
   const controls = refreshControls(() => load(true), status);
   type.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { kind = type.value.trim(); load(true, true); }, 100); });
   more.addEventListener('click', () => load(false));
-  const userChip = h('span', { class: 'mute' }, t('onlyUser', user.slice(0, 8)), ' ', h('a', { onclick: () => { user = ''; userChip.remove(); load(true, true); } }, '✕'));
-  return appShell(app, 'events', h('div', { class: 'row' }, user ? userChip : null, type, platformSelect(app, () => load(true, true)), h('span', { class: 'mute' }, t('filterHint')), h('span', { class: 'sp' }), ...controls),
+  // The user filter combines with the event-name and platform filters; a pending keystroke search is folded into this load.
+  const userChip = h('span', { class: 'mute uchip' });
+  const showUser = () => (userChip.style.display = user ? '' : 'none', userChip.replaceChildren(...(user ? [h('i', { class: 'uc', style: `background:${userColor(user)}` }), t('onlyUser', user.slice(0, 8)), ' ',
+    h('a', { onclick: () => setUser('') }, '✕')] : [])));
+  function setUser(u) { user = u; clearTimeout(timer); kind = type.value.trim(); showUser(); load(true, true); }
+  showUser();
+  return appShell(app, 'events', h('div', { class: 'row' }, userChip, type, platformSelect(app, () => load(true, true)), h('span', { class: 'mute' }, t('filterHint')), h('span', { class: 'sp' }), ...controls),
     h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {}, h('thead', {}, h('tr', {}, ['colTime', 'colEvent', 'colEnv', 'colParams'].map(x => h('th', {}, t(x))))), tbody)), more);
 }
 
