@@ -92,7 +92,7 @@ const I18N = {
     colType: 'Event', colUsers: 'Users', colEvents: 'Events', colLast: 'Last seen',
     errorsTitle: 'Errors over time', errId: 'Error', errCategory: 'Category', errMessage: 'Message', noErrors: 'No errors in this range.',
     errorsNote: 'Counts the SDK\'s preset TelemetryDeck.Error.occurred events.',
-    loadMore: 'Load more', filterPh: 'Filter by event name (exact match)', filterHint: 'Press Enter; includes test data',
+    loadMore: 'Load more', filterPh: 'Filter by event name (fuzzy match)', filterHint: 'Includes test data',
     colTime: 'Time', colEvent: 'Event', colEnv: 'Environment', colParams: 'Parameters',
     sysParams: n => `System parameters (${n})`,
     basicInfo: 'General', retention: 'Data retention', daysUnit: 'days', save: 'Save', appId: 'App ID: ',
@@ -224,7 +224,7 @@ Steps:
     colType: '事件', colUsers: '用户', colEvents: '事件数', colLast: '最近一次',
     errorsTitle: '错误趋势', errId: '错误', errCategory: '类别', errMessage: '信息', noErrors: '这个时间范围内没有错误。',
     errorsNote: '统计 SDK 预设的 TelemetryDeck.Error.occurred 事件。',
-    loadMore: '加载更多', filterPh: '按事件名过滤(精确匹配)', filterHint: '回车确认;含测试数据',
+    loadMore: '加载更多', filterPh: '按事件名过滤(模糊匹配)', filterHint: '含测试数据',
     colTime: '时间', colEvent: '事件', colEnv: '环境', colParams: '参数',
     sysParams: n => `系统参数 (${n})`,
     basicInfo: '基本信息', retention: '数据保留', daysUnit: '天', save: '保存', appId: 'App ID: ',
@@ -708,13 +708,15 @@ function params(json) {
 }
 
 async function eventsView(app) {
-  let kind = '', user = '', rows = [];
+  let kind = '', user = '', rows = [], seq = 0, timer;
   try { kind = sessionStorage.getItem('evfilter') || ''; sessionStorage.removeItem('evfilter'); user = sessionStorage.getItem('evuser') || ''; sessionStorage.removeItem('evuser'); } catch {}
   const tbody = h('tbody'), more = h('button', {}, t('loadMore')), type = h('input', { placeholder: t('filterPh'), value: kind }), status = h('span', { class: 'mute' });
   const load = async (reset, force) => {
     const before = !reset && rows.length ? `&before=${rows.at(-1).id}` : '';
+    const my = ++seq;
     const page = await api('GET', `/apps/${app.id}/events?limit=100&type=${encodeURIComponent(kind)}&user=${user}&platform=${encodeURIComponent(curQ(app).platform || '')}${before}`);
     // On refresh, leave the DOM alone when nothing is new so expanded parameters stay open (new events always have a larger id).
+    if (my !== seq) return; // a newer request (e.g. the next keystroke) owns the table
     if (reset && !force && rows.length && page[0]?.id === rows[0].id) return;
     if (reset) { rows = []; tbody.replaceChildren(); }
     rows.push(...page);
@@ -727,7 +729,7 @@ async function eventsView(app) {
   await load(true, true);
   status.textContent = t('updatedAt', nowLabel());
   const controls = refreshControls(() => load(true), status);
-  type.addEventListener('keydown', e => { if (e.key === 'Enter') { kind = type.value.trim(); load(true, true); } });
+  type.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { kind = type.value.trim(); load(true, true); }, 100); });
   more.addEventListener('click', () => load(false));
   const userChip = h('span', { class: 'mute' }, t('onlyUser', user.slice(0, 8)), ' ', h('a', { onclick: () => { user = ''; userChip.remove(); load(true, true); } }, '✕'));
   return appShell(app, 'events', h('div', { class: 'row' }, user ? userChip : null, type, platformSelect(app, () => load(true, true)), h('span', { class: 'mute' }, t('filterHint')), h('span', { class: 'sp' }), ...controls),

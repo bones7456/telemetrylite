@@ -420,6 +420,7 @@ async fn errors(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<St
 }
 
 async fn events(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<String, String>>) -> R {
+    // Case-insensitive substring of the event name.
     let kind = p.get("type").filter(|t| !t.is_empty()).cloned();
     let before = p.get("before").and_then(|b| b.parse::<i64>().ok());
     let limit: i64 = p.get("limit").and_then(|l| l.parse().ok()).unwrap_or(100).clamp(1, 500);
@@ -429,7 +430,7 @@ async fn events(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<St
     let rows = with_db(&st, move |c| q(c,
         "SELECT id, ts, type, user_hash, session_id, float_value, is_test, app_version, os, os_version,
                 device_model, locale, country, city, payload
-         FROM signal WHERE app_id=?1 AND (?2 IS NULL OR type=?2) AND (?3 IS NULL OR id<?3) AND (?5 IS NULL OR os = ?5)
+         FROM signal WHERE app_id=?1 AND (?2 IS NULL OR instr(lower(type), lower(?2)) > 0) AND (?3 IS NULL OR id<?3) AND (?5 IS NULL OR os = ?5)
            AND (?6 IS NULL OR substr(user_hash, 1, length(?6)) = ?6)
          ORDER BY id DESC LIMIT ?4", &[&id, &kind, &before, &limit, &os, &user])).await?;
     Ok(Json(Value::Array(rows)))
