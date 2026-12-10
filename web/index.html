@@ -19,7 +19,7 @@ main:has(.wide){max-width:min(1800px,100%)}
 body:has(.wide) header{padding-inline:16px}
 .kvs{display:flex;flex-wrap:wrap;gap:0 16px}.kvs>div{white-space:nowrap}.kvs>details{flex-basis:100%}
 td.nw{white-space:nowrap}
-.uc{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:8px;vertical-align:-2px}a.uc{cursor:pointer}.utz{font-size:12px;margin-left:22px}.uchip{margin-left:25px} /* under the table's squares: card border 1 + padding 16 + cell padding 8 */
+.uc{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:8px;vertical-align:-2px}a.uc{cursor:pointer}.utz{font-size:12px;margin-left:22px}.end{margin-top:12px;font-size:13px;text-align:center}.uchip{margin-left:25px} /* under the table's squares: card border 1 + padding 16 + cell padding 8 */
 td.rec{white-space:pre-wrap;word-break:break-word;max-width:420px;vertical-align:top}
 footer{text-align:center;color:var(--mute);font-size:12px;padding:24px}
 h2{margin:0 0 16px;font-size:20px}h3{margin:0 0 12px;font-size:15px;font-weight:600}
@@ -186,7 +186,7 @@ Steps:
     modeOpen: 'Open', modeStrict: 'Locked', lock: 'Lock structure', unlock: 'Unlock',
     lockHint: 'Open: anyone with the write key can add fields. Lock the table once real data has arrived.',
     backToTables: '← All tables', titlePh: 'Display name', noRecords: 'No records',
-    colUser: 'User', userEventsTip: "This user's events (the same user as in the app's telemetry, when the client sends X-TL-User)", onlyUser: u => `Only user ${u}`, ucOnly: 'Click to show only this user', ucAll: 'Click to show all users', tzSdk: 'reported by the SDK', tzGuess: 'guessed from the country/city',
+    colUser: 'User', userEventsTip: "This user's events (the same user as in the app's telemetry, when the client sends X-TL-User)", onlyUser: u => `Only user ${u}`, ucOnly: 'Click to show only this user', ucAll: 'Click to show all users', tzSdk: 'reported by the SDK', noMore: 'No more events', tzGuess: 'guessed from the country/city',
     filterField: 'Filter by field…', filterContains: 'contains… (Enter)', filterEquals: 'equals… (Enter)', unchecked: 'not checked', clearFilter: 'Clear',
     recordsTitle: 'Records (surveys, ratings, feedback)', autoCreate: 'Create a table on its first record',
     recordLimit: 'Record limit', bytesLimit: 'Storage limit', mbUnit: 'MB',
@@ -316,7 +316,7 @@ Steps:
     modeOpen: '开放', modeStrict: '已锁定', lock: '锁定结构', unlock: '解锁',
     lockHint: '开放:持有写入 key 的任何人都能新增字段。真实数据进来后请锁定。',
     backToTables: '← 全部表', titlePh: '显示名称', noRecords: '没有记录',
-    colUser: '用户', userEventsTip: '这个用户的事件(客户端发了 X-TL-User 时,和遥测里是同一个用户)', onlyUser: u => `只看用户 ${u}`, ucOnly: '点击只看此用户', ucAll: '点击显示全部用户', tzSdk: 'SDK 上报', tzGuess: '按国家/城市推断',
+    colUser: '用户', userEventsTip: '这个用户的事件(客户端发了 X-TL-User 时,和遥测里是同一个用户)', onlyUser: u => `只看用户 ${u}`, ucOnly: '点击只看此用户', ucAll: '点击显示全部用户', tzSdk: 'SDK 上报', noMore: '没有更多了', tzGuess: '按国家/城市推断',
     filterField: '按字段筛选…', filterContains: '包含…(回车)', filterEquals: '等于…(回车)', unchecked: '未勾选', clearFilter: '清除',
     recordsTitle: '记录(问卷、评分、反馈)', autoCreate: '收到第一条记录时自动建表',
     recordLimit: '记录上限', bytesLimit: '存储上限', mbUnit: 'MB',
@@ -758,7 +758,7 @@ function userTime(r) {
 async function eventsView(app) {
   let kind = '', user = '', rows = [], seq = 0, timer;
   try { kind = sessionStorage.getItem('evfilter') || ''; sessionStorage.removeItem('evfilter'); user = sessionStorage.getItem('evuser') || ''; sessionStorage.removeItem('evuser'); } catch {}
-  const tbody = h('tbody'), more = h('button', {}, t('loadMore')), type = h('input', { placeholder: t('filterPh'), value: kind }), status = h('span', { class: 'mute' });
+  const tbody = h('tbody'), more = h('button', {}, t('loadMore')), end = h('div', { class: 'mute end' }), type = h('input', { placeholder: t('filterPh'), value: kind }), status = h('span', { class: 'mute' });
   const load = async (reset, force) => {
     const before = !reset && rows.length ? `&before=${rows.at(-1).id}` : '';
     const my = ++seq;
@@ -774,6 +774,8 @@ async function eventsView(app) {
       h('td', { class: 'mute' }, [r.app_version, osLabel(r), r.device_model, r.country && [countryName(r.country), cityName(r.city)].filter(Boolean).join(' / ')].filter(Boolean).join(' · ')),
       h('td', { class: 'm' }, r.payload === '{}' ? '' : params(r.payload))));
     more.style.display = page.length < 100 ? 'none' : '';
+    // Fewer than a full page: everything that matches is shown.
+    end.textContent = page.length < 100 ? t(rows.length ? 'noMore' : 'noData') : '';
   };
   await load(true, true);
   status.textContent = t('updatedAt', nowLabel());
@@ -787,7 +789,7 @@ async function eventsView(app) {
   function setUser(u) { user = u; clearTimeout(timer); kind = type.value.trim(); showUser(); load(true, true); }
   showUser();
   return appShell(app, 'events', h('div', { class: 'row' }, userChip, type, platformSelect(app, () => load(true, true)), h('span', { class: 'mute' }, t('filterHint')), h('span', { class: 'sp' }), ...controls),
-    h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {}, h('thead', {}, h('tr', {}, ['colTime', 'colEvent', 'colEnv', 'colParams'].map(x => h('th', {}, t(x))))), tbody)), more);
+    h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {}, h('thead', {}, h('tr', {}, ['colTime', 'colEvent', 'colEnv', 'colParams'].map(x => h('th', {}, t(x))))), tbody)), more, end);
 }
 
 // ---- tables and records (Airtable-compatible /v0) ----
