@@ -19,6 +19,7 @@ main:has(.wide){max-width:min(1800px,100%)}
 body:has(.wide) header{padding-inline:16px}
 .kvs{display:flex;flex-wrap:wrap;gap:0 16px}.kvs>div{white-space:nowrap}.kvs>details{flex-basis:100%}
 td.nw{white-space:nowrap}
+.uc{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:8px;vertical-align:-2px}
 td.rec{white-space:pre-wrap;word-break:break-word;max-width:420px;vertical-align:top}
 footer{text-align:center;color:var(--mute);font-size:12px;padding:24px}
 h2{margin:0 0 16px;font-size:20px}h3{margin:0 0 12px;font-size:15px;font-weight:600}
@@ -707,6 +708,9 @@ function params(json) {
     sys.length ? h('details', {}, h('summary', { class: 'mute' }, t('sysParams', sys.length)), sys.map(([k, v]) => line([k.slice(14), v]))) : null);
 }
 
+// A user's colour, derived from their hash so all of one user's events share it.
+const userColor = hash => `hsl(${parseInt(hash.slice(0, 6), 16) % 360} ${55 + parseInt(hash[6], 16) % 3 * 10}% ${45 + parseInt(hash[7], 16) % 3 * 8}%)`;
+
 async function eventsView(app) {
   let kind = '', user = '', rows = [], seq = 0, timer;
   try { kind = sessionStorage.getItem('evfilter') || ''; sessionStorage.removeItem('evfilter'); user = sessionStorage.getItem('evuser') || ''; sessionStorage.removeItem('evuser'); } catch {}
@@ -721,7 +725,7 @@ async function eventsView(app) {
     if (reset) { rows = []; tbody.replaceChildren(); }
     rows.push(...page);
     for (const r of page) tbody.append(h('tr', {},
-      h('td', { class: 'nw' }, when(r.ts), r.is_test ? ' 🧪' : ''), h('td', { class: 'nw' }, r.type),
+      h('td', { class: 'nw' }, h('i', { class: 'uc', title: r.user_hash || null, style: r.user_hash ? `background:${userColor(r.user_hash)}` : null }), when(r.ts), r.is_test ? ' 🧪' : ''), h('td', { class: 'nw' }, r.type),
       h('td', { class: 'mute' }, [r.app_version, osLabel(r), r.device_model, r.country && [countryName(r.country), cityName(r.city)].filter(Boolean).join(' / ')].filter(Boolean).join(' · ')),
       h('td', { class: 'm' }, r.payload === '{}' ? '' : params(r.payload))));
     more.style.display = page.length < 100 ? 'none' : '';
