@@ -17,7 +17,7 @@ header select{padding:2px 6px;font-size:13px}
 main{max-width:1100px;margin:0 auto;padding:24px 16px}
 main:has(.wide){max-width:min(1800px,100%)}
 body:has(.wide) header{padding-inline:16px}
-.kvs{display:flex;flex-wrap:wrap;gap:0 16px}.kvs>div{white-space:nowrap}.kvs>details{flex-basis:100%}
+.kvs{display:flex;flex-wrap:wrap;gap:0 16px}.kvs>div{min-width:0}.kvs>details{flex-basis:100%}
 td.nw{white-space:nowrap}
 .uc{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:8px;vertical-align:-2px}a.uc{cursor:pointer}.utz{font-size:12px;margin-left:22px}.end{margin-top:12px;font-size:13px;text-align:center}.uchip{margin-left:25px} /* under the table's squares: card border 1 + padding 16 + cell padding 8 */
 td.rec{white-space:pre-wrap;word-break:break-word;max-width:420px;vertical-align:top}
@@ -771,7 +771,9 @@ async function eventsView(app) {
     for (const r of page) tbody.append(h('tr', {},
       h('td', { class: 'nw' }, r.user_hash ? h('a', { class: 'uc', title: `${r.user_hash}\n${t(user ? 'ucAll' : 'ucOnly')}`, style: `background:${userColor(r.user_hash)}`,
         onclick: () => setUser(user ? '' : r.user_hash) }) : h('i', { class: 'uc' }), when(r.ts), r.is_test ? ' 🧪' : '', userTime(r)), h('td', { class: 'nw' }, r.type),
-      h('td', { class: 'mute' }, [r.app_version, osLabel(r), r.device_model, r.country && [countryName(r.country), cityName(r.city)].filter(Boolean).join(' / ')].filter(Boolean).join(' · ')),
+      // Device on one line, place on the next; neither wraps, so a long parameter can't squeeze this column into a narrow strip.
+      h('td', { class: 'mute nw' }, h('div', {}, [r.app_version, osLabel(r), r.device_model].filter(Boolean).join(' · ')),
+        r.country ? h('div', {}, [countryName(r.country), cityName(r.city)].filter(Boolean).join(' / ')) : null),
       h('td', { class: 'm' }, r.payload === '{}' ? '' : params(r.payload))));
     more.style.display = page.length < 100 ? 'none' : '';
     // Fewer than a full page: everything that matches is shown.
