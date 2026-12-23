@@ -14,7 +14,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, ToSql, types::{Value as SqlValue, ValueRef}};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 type S = State<Arc<AppState>>;
 type R = Result<Json<Value>, E>;
@@ -324,26 +324,103 @@ fn win(p: &HashMap<String, String>) -> Win {
     }
 }
 
+/// Events, distinct users and distinct sessions of one group.
+#[derive(Default)]
+pub(crate) struct Tally {
+    pub events: i64,
+    users: HashSet<u32>,
+    sessions: HashSet<u32>,
+}
+
+impl Tally {
+    pub fn users(&self) -> usize {
+        self.users.len()
+    }
+    pub fn sessions(&self) -> usize {
+        self.sessions.len()
+    }
+}
+
+/// The overview's breakdowns of the same events: in total, per time bucket, per type and per `DIMS` dimension.
+#[derive(Default)]
+pub(crate) struct Breakdown {
+    pub total: Tally,
+    pub series: HashMap<String, Tally>,
+    pub types: HashMap<String, Tally>,
+    /// In `DIMS` order; NULL and '' are both the key "".
+    pub dims: Vec<HashMap<String, Tally>>,
+}
+
+impl Breakdown {
+    /// The `n` largest groups of `m`: by events, or by users when `by_users`; ties by the other count, then by key.
+    pub fn top(m: &HashMap<String, Tally>, by_users: bool, n: usize) -> Vec<(&str, &Tally)> {
+        let mut v: Vec<(&str, &Tally)> = m.iter().map(|(k, t)| (k.as_str(), t)).collect();
+        let key = |t: &Tally| if by_users { (t.users(), t.events as usize) } else { (t.events as usize, t.users()) };
+        v.sort_by(|a, b| key(b.1).cmp(&key(a.1)).then(a.0.cmp(b.0)));
+        v.truncate(n);
+        v
+    }
+}
+
+/// Builds every breakdown in one pass over the events that match `filter`, with `bucket` as the time bucket of an
+/// event. One `COUNT(DISTINCT …)` query per breakdown would read (and sort) all of them ten times.
+pub(crate) fn breakdown(c: &Connection, bucket: &str, filter: &str, args: &[&dyn ToSql]) -> rusqlite::Result<Breakdown> {
+    let dims: Vec<&str> = DIMS.iter().map(|d| d.1).collect();
+    let mut st = c.prepare(&format!("SELECT {bucket}, type, user_hash, session_id, {} FROM signal WHERE {filter}", dims.join(", ")))?;
+    let mut rows = st.query(args)?;
+    let mut b = Breakdown { dims: (0..DIMS.len()).map(|_| HashMap::new()).collect(), ..Default::default() };
+    let (mut users, mut sessions) = (HashMap::<String, u32>::new(), HashMap::<String, u32>::new());
+    // Ids instead of strings in the per-group sets; a string is copied only the first time it is seen.
+    fn id(ids: &mut HashMap<String, u32>, s: Option<&str>) -> Option<u32> {
+        let s = s?;
+        if let Some(i) = ids.get(s) { return Some(*i); }
+        let i = ids.len() as u32;
+        ids.insert(s.to_string(), i);
+        Some(i)
+    }
+    fn add(m: &mut HashMap<String, Tally>, k: &str, user: Option<u32>, session: Option<u32>) {
+        let t = match m.get_mut(k) { Some(t) => t, None => m.entry(k.to_string()).or_default() };
+        t.events += 1;
+        if let Some(u) = user { t.users.insert(u); }
+        if let Some(s) = session { t.sessions.insert(s); }
+    }
+    while let Some(r) = rows.next()? {
+        let text = |i: usize| r.get_ref(i).and_then(|v| v.as_str_or_null().map_err(Into::into));
+        let (user, session) = (id(&mut users, text(2)?), id(&mut sessions, text(3)?));
+        add(&mut b.series, text(0)?.unwrap_or(""), user, session);
+        add(&mut b.types, text(1)?.unwrap_or(""), user, None);
+        for (i, m) in b.dims.iter_mut().enumerate() {
+            add(m, text(4 + i)?.unwrap_or(""), user, None);
+        }
+        b.total.events += 1;
+        if let Some(u) = user { b.total.users.insert(u); }
+        if let Some(s) = session { b.total.sessions.insert(s); }
+    }
+    Ok(b)
+}
+
 async fn stats(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<String, String>>) -> R {
     let Win { since, test, fmt, tz_sec, os } = win(&p);
     let (hour_ago, other) = (now_ms() - 3_600_000, 1 - test);
     let out = with_db(&st, move |c| {
         // `n` is the number of the platform placeholder; every query binds `os` as its last parameter.
-        let w = |n: usize| format!("FROM signal WHERE app_id=?1 AND ts>=?2 AND is_test=?3 AND (?{n} IS NULL OR os = ?{n})");
-        let args: &[&dyn ToSql] = &[&id, &since, &test, &os];
-        let totals = q(c, &format!("SELECT COUNT(*) events, COUNT(DISTINCT user_hash) users, COUNT(DISTINCT session_id) sessions {}", w(4)), args)?;
-        let series = q(c, &format!("SELECT strftime(?4, ts/1000 + ?5, 'unixepoch') t, COUNT(*) events, COUNT(DISTINCT user_hash) users {} GROUP BY t ORDER BY t", w(6)),
-            &[&id, &since, &test, &fmt, &tz_sec, &os])?;
-        let top = q(c, &format!("SELECT type, COUNT(*) events, COUNT(DISTINCT user_hash) users {} GROUP BY type ORDER BY events DESC LIMIT 20", w(4)), args)?;
+        let w = |n: usize| format!("app_id=?1 AND ts>=?2 AND is_test=?3 AND (?{n} IS NULL OR os = ?{n})");
+        let b = breakdown(c, "strftime(?4, ts/1000 + ?5, 'unixepoch')", &w(6), &[&id, &since, &test, &fmt, &tz_sec, &os])?;
+        let mut series: Vec<(&String, &Tally)> = b.series.iter().collect();
+        series.sort_by_key(|s| s.0);
+        let series: Vec<Value> = series.into_iter().map(|(t, s)| json!({ "t": t, "events": s.events, "users": s.users() })).collect();
+        let top: Vec<Value> = Breakdown::top(&b.types, false, 20).into_iter()
+            .map(|(k, t)| json!({ "type": k, "events": t.events, "users": t.users() })).collect();
         let mut dims = Map::new();
-        for (name, expr) in DIMS {
-            let rows = q(c, &format!("SELECT COALESCE(NULLIF({expr},''),'') v, COUNT(DISTINCT user_hash) users, COUNT(*) events {} GROUP BY v ORDER BY users DESC, events DESC LIMIT 8", w(4)), args)?;
-            dims.insert(name.into(), Value::Array(rows));
+        for ((name, _), m) in DIMS.iter().zip(&b.dims) {
+            let rows = Breakdown::top(m, true, 8).into_iter().map(|(k, t)| json!({ "v": k, "users": t.users(), "events": t.events })).collect();
+            dims.insert(name.to_string(), Value::Array(rows));
         }
         // 最近 1 小时的用户数(接入调试用);另一种数据类型(正式/测试)里有多少事件,用于提示
-        let last_hour = q(c, &format!("SELECT COUNT(DISTINCT user_hash) n {}", w(4)), &[&id, &hour_ago, &test, &os])?;
-        let hidden = q(c, &format!("SELECT COUNT(*) n {}", w(4)), &[&id, &since, &other, &os])?;
-        Ok(json!({ "totals": totals.first(), "series": series, "top": top, "dims": dims,
+        let last_hour = q(c, &format!("SELECT COUNT(DISTINCT user_hash) n FROM signal WHERE {}", w(4)), &[&id, &hour_ago, &test, &os])?;
+        let hidden = q(c, &format!("SELECT COUNT(*) n FROM signal WHERE {}", w(4)), &[&id, &since, &other, &os])?;
+        let totals = json!({ "events": b.total.events, "users": b.total.users(), "sessions": b.total.sessions() });
+        Ok(json!({ "totals": totals, "series": series, "top": top, "dims": dims,
                    "last_hour_users": last_hour[0]["n"], "other_events": hidden[0]["n"] }))
     }).await?;
     Ok(Json(out))
@@ -770,6 +847,37 @@ mod tests {
             assert!(want.len() > 10, "{want:?}");
             assert_eq!(got["rows"], Value::Array(want), "test={test} os={os:?} tz={tz_sec}");
         }
+    }
+
+    /// Every breakdown counts what a `COUNT(DISTINCT …)` query per breakdown would.
+    #[test]
+    fn breakdown_matches_count_distinct() {
+        let c = db();
+        fill(&c, 3000, 300, 60);
+        c.execute("UPDATE signal SET session_id = 's' || (id % 500), app_version = CASE id % 4 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE '1.' || (id % 7) END,
+                   type = 't' || (id % 13), user_hash = CASE WHEN id % 50 = 0 THEN NULL ELSE user_hash END", []).unwrap();
+        let w = "app_id='a' AND is_test=0";
+        let b = breakdown(&c, "strftime('%Y-%m-%d', ts/1000, 'unixepoch')", w, &[]).unwrap();
+        let one = |sql: &str| -> Vec<(String, i64, i64)> {
+            c.prepare(&format!("{sql} FROM signal WHERE {w} GROUP BY k")).unwrap()
+                .query_map([], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let mine = |m: &HashMap<String, Tally>| -> Vec<(String, i64, i64)> {
+            let mut v: Vec<_> = m.iter().map(|(k, t)| (k.clone(), t.events, t.users() as i64)).collect();
+            v.sort();
+            v
+        };
+        let (e, u, s): (i64, i64, i64) = c.query_row(&format!("SELECT COUNT(*), COUNT(DISTINCT user_hash), COUNT(DISTINCT session_id) FROM signal WHERE {w}"), [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((b.total.events, b.total.users() as i64, b.total.sessions() as i64), (e, u, s));
+        assert_eq!(mine(&b.series), one("SELECT strftime('%Y-%m-%d', ts/1000, 'unixepoch') k, COUNT(*), COUNT(DISTINCT user_hash)"));
+        assert_eq!(mine(&b.types), one("SELECT type k, COUNT(*), COUNT(DISTINCT user_hash)"));
+        for ((name, expr), m) in DIMS.iter().zip(&b.dims) {
+            assert_eq!(mine(m), one(&format!("SELECT COALESCE(NULLIF({expr},''),'') k, COUNT(*), COUNT(DISTINCT user_hash)")), "{name}");
+        }
+        let top = Breakdown::top(&b.dims[0], true, 3);
+        assert_eq!(top.len(), 3);
+        assert!(top.windows(2).all(|p| (p[0].1.users(), p[0].1.events) >= (p[1].1.users(), p[1].1.events)));
     }
 
     /// Joining first-seen users back to their weeks took ~5 s here in debug builds; the single pass stays well under.

@@ -3,7 +3,7 @@
 //! Authenticated with a per-app read key (`tlr_…`) in `Authorization: Bearer`. Read-only JSON; every
 //! error carries a machine-readable `error` code and a `hint` that says how to fix the request.
 
-use crate::{AppState, admin::{DIMS, ERR_TYPE, q, retention_query}, db::now_ms, ingest::sha256_hex};
+use crate::{AppState, admin::{Breakdown, DIMS, ERR_TYPE, Tally, breakdown, q, retention_query}, db::now_ms, ingest::sha256_hex};
 use axum::{
     Extension, Json, Router,
     extract::{Query, Request, State},
@@ -516,19 +516,25 @@ async fn overview(State(st): S, Extension(ctx): Extension<Ctx>, Query(raw): Quer
             let r = qb.run(c, &format!("SELECT COUNT(*) e, COUNT(DISTINCT user_hash) u, COUNT(DISTINCT session_id) s FROM signal WHERE {BASE}"))?;
             Ok((r[0]["e"].as_i64().unwrap_or(0), r[0]["u"].as_i64().unwrap_or(0), r[0]["s"].as_i64().unwrap_or(0)))
         };
-        let cur = totals(since, until)?;
         let prev = totals(since - span, since)?;
         let qb = Qb::new(&a2, &W { since, until, test, os: os.clone(), tz_min: 0 }, since, until);
         let new_users = qb.run(c, "SELECT COUNT(*) n FROM (SELECT MIN(ts) f FROM signal WHERE app_id=?1 AND (?4=2 OR is_test=?4) AND user_hash IS NOT NULL AND (?5 IS NULL OR os = ?5 COLLATE NOCASE) GROUP BY user_hash) WHERE f>=?2 AND f<?3")?;
-        let series = qb.run(c, &format!("SELECT strftime('{fmt}', ts/1000 + {tz_sec}, 'unixepoch') t, COUNT(*) events, COUNT(DISTINCT user_hash) users, COUNT(DISTINCT session_id) sessions FROM signal WHERE {BASE} GROUP BY t ORDER BY t"))?;
-        let top = qb.run(c, &format!("SELECT type, COUNT(*) events, COUNT(DISTINCT user_hash) users FROM signal WHERE {BASE} GROUP BY type ORDER BY events DESC LIMIT 20"))?;
+        let b = breakdown(c, &format!("strftime('{fmt}', ts/1000 + {tz_sec}, 'unixepoch')"), BASE, &qb.refs())?;
+        let cur = (b.total.events, b.total.users() as i64, b.total.sessions() as i64);
+        let mut series: Vec<(&String, &Tally)> = b.series.iter().collect();
+        series.sort_by_key(|s| s.0);
+        let series: Vec<Value> = series.into_iter()
+            .map(|(t, s)| json!({ "t": t, "events": s.events, "users": s.users(), "sessions": s.sessions() })).collect();
+        let top: Vec<Value> = Breakdown::top(&b.types, false, 20).into_iter()
+            .map(|(k, t)| json!({ "type": k, "events": t.events, "users": t.users() })).collect();
         let mut dims = Map::new();
-        for (name, expr) in DIMS {
-            let mut rows = qb.run(c, &format!("SELECT COALESCE(NULLIF({expr},''),'(none)') value, COUNT(DISTINCT user_hash) users, COUNT(*) events FROM signal WHERE {BASE} GROUP BY value ORDER BY users DESC, events DESC LIMIT 8"))?;
-            for r in &mut rows {
-                if cur.1 > 0 { r["share"] = json!((r["users"].as_f64().unwrap_or(0.0) / cur.1 as f64 * 1000.0).round() / 1000.0); }
-            }
-            dims.insert(name.into(), Value::Array(rows));
+        for ((name, _), m) in DIMS.iter().zip(&b.dims) {
+            let rows = Breakdown::top(m, true, 8).into_iter().map(|(k, t)| {
+                let mut r = json!({ "value": if k.is_empty() { "(none)" } else { k }, "users": t.users(), "events": t.events });
+                if cur.1 > 0 { r["share"] = json!((t.users() as f64 / cur.1 as f64 * 1000.0).round() / 1000.0); }
+                r
+            }).collect();
+            dims.insert(name.to_string(), Value::Array(rows));
         }
         let mut qe = Qb::new(&a2, &W { since, until, test, os: os.clone(), tz_min: 0 }, since, until);
         let n = qe.push(ERR_TYPE.to_string());
