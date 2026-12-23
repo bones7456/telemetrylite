@@ -412,6 +412,16 @@ async fn retention(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap
     Ok(Json(with_db(&st, move |c| retention_query(c, &id, test, tz_sec, &os)).await?))
 }
 
+/// One pass over the app's events: `w` is each user's weeks (first and last event in each), and a window over a
+/// user's weeks gives their first week. Do not join a per-user "first seen" set back to the events instead: SQLite
+/// runs that join as a nested scan with no index, which grows with the square of the users (seconds at 20k events).
+const RETENTION_SQL: &str =
+    "WITH w AS (SELECT user_hash, (ts + ?3 + ?6) / ?7 AS wk, MIN(ts) t0, MAX(ts) t1 FROM signal
+                WHERE app_id=?1 AND is_test=?2 AND user_hash IS NOT NULL AND (?8 IS NULL OR os = ?8) GROUP BY user_hash, wk),
+          u AS (SELECT wk, t1, (MIN(t0) OVER (PARTITION BY user_hash) + ?3 + ?6) / ?7 AS cohort FROM w)
+     SELECT cohort, wk - cohort AS n, COUNT(*) users FROM u
+     WHERE t1 >= ?4 AND cohort >= ?5 AND wk >= cohort GROUP BY cohort, n ORDER BY cohort, n";
+
 /// Shared with the read API (`/r/v1/overview`).
 pub(crate) fn retention_query(c: &Connection, id: &str, test: i64, tz_sec: i64, os: &Option<String>) -> rusqlite::Result<Value> {
     const WEEK: i64 = 7 * 86_400_000;
@@ -420,14 +430,7 @@ pub(crate) fn retention_query(c: &Connection, id: &str, test: i64, tz_sec: i64, 
     let cur = (now_ms() + tz + MON) / WEEK;
     let first_cohort = cur - 7;
     let active_since = now_ms() - 9 * WEEK;
-    let rows = q(c,
-        "WITH f AS (SELECT user_hash, MIN(ts) first_ts FROM signal WHERE app_id=?1 AND is_test=?2 AND user_hash IS NOT NULL AND (?8 IS NULL OR os = ?8) GROUP BY user_hash),
-              a AS (SELECT DISTINCT user_hash, (ts + ?3 + ?6) / ?7 AS wk FROM signal
-                    WHERE app_id=?1 AND is_test=?2 AND user_hash IS NOT NULL AND ts >= ?4 AND (?8 IS NULL OR os = ?8)),
-              j AS (SELECT (f.first_ts + ?3 + ?6) / ?7 AS cohort, a.wk AS wk FROM f JOIN a ON a.user_hash = f.user_hash)
-         SELECT cohort, wk - cohort AS n, COUNT(*) users FROM j
-         WHERE cohort >= ?5 AND wk >= cohort GROUP BY cohort, n ORDER BY cohort, n",
-        &[&id, &test, &tz, &active_since, &first_cohort, &MON, &WEEK, &os])?;
+    let rows = q(c, RETENTION_SQL, &[&id, &test, &tz, &active_since, &first_cohort, &MON, &WEEK, &os])?;
     Ok(json!({ "rows": rows, "week_ms": WEEK, "mon_ms": MON }))
 }
 
@@ -711,4 +714,71 @@ async fn table_export(State(st): S, Path((id, tid)): Path<(String, String)>, Que
     });
     let body = axum::body::Body::from_stream(futures_util::StreamExt::chain(futures_util::stream::once(async { Ok::<_, std::io::Error>(first) }), rest));
     Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file}{}.csv\"", if test { "-test" } else { "" }))], body).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        crate::db::init(&c).unwrap();
+        c.execute("INSERT INTO app(id,name,created_at) VALUES('a','n',1)", []).unwrap();
+        c
+    }
+
+    #[test]
+    fn retention_counts_returning_users() {
+        let c = db();
+        let (now, week) = (now_ms(), 7 * 86_400_000);
+        for (user, ts) in [("u1", now - week), ("u1", now), ("u2", now)] {
+            c.execute("INSERT INTO signal(app_id,ts,received_at,type,user_hash) VALUES('a',?1,?1,'t',?2)", params![ts, user]).unwrap();
+        }
+        let rows = retention_query(&c, "a", 0, 0, &None).unwrap()["rows"].clone();
+        let got: Vec<(i64, i64)> = rows.as_array().unwrap().iter().map(|r| (r["n"].as_i64().unwrap(), r["users"].as_i64().unwrap())).collect();
+        // u1's cohort: week 0 and week 1; u2's cohort (this week): week 0.
+        assert_eq!(got, [(0, 1), (1, 1), (0, 1)]);
+    }
+
+    /// `n` events of `users` users over the last `days` days: users join one after another (user k some time after
+    /// user k-1) and come back at scattered times after that, on mixed platforms; every 7th user sends test data.
+    fn fill(c: &Connection, n: i64, users: i64, days: i64) {
+        c.execute(
+            "WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < ?2 - 1),
+                  e AS (SELECT i, i * 104729 % ?3 AS u FROM s)
+             INSERT INTO signal(app_id,ts,received_at,type,user_hash,os,is_test)
+             SELECT 'a', ?1 - (?4 * 24 - u * ?4 * 24 / ?3) * (i * 7919 % 1000) / 1000 * 3600000, ?1, 't', 'u' || u,
+                    CASE u % 3 WHEN 0 THEN 'Android' ELSE 'iOS' END, (u % 7 = 0) FROM e",
+            params![now_ms(), n, users, days]).unwrap();
+    }
+
+    /// The new single pass answers exactly what the straightforward join of first-seen week and active weeks does.
+    #[test]
+    fn retention_matches_the_join_formulation() {
+        const JOIN: &str = "WITH f AS MATERIALIZED (SELECT user_hash, MIN(ts) first_ts FROM signal WHERE app_id=?1 AND is_test=?2 AND user_hash IS NOT NULL AND (?8 IS NULL OR os = ?8) GROUP BY user_hash),
+              a AS (SELECT DISTINCT user_hash, (ts + ?3 + ?6) / ?7 AS wk FROM signal WHERE app_id=?1 AND is_test=?2 AND user_hash IS NOT NULL AND ts >= ?4 AND (?8 IS NULL OR os = ?8))
+            SELECT (f.first_ts + ?3 + ?6) / ?7 AS cohort, a.wk - (f.first_ts + ?3 + ?6) / ?7 AS n, COUNT(*) users FROM f JOIN a USING (user_hash)
+            WHERE cohort >= ?5 AND n >= 0 GROUP BY cohort, n ORDER BY cohort, n";
+        let c = db();
+        fill(&c, 3000, 300, 120);
+        for (test, os, tz_sec) in [(0, None, 0), (1, None, 0), (0, Some("iOS".to_string()), 0), (0, None, 8 * 3600), (0, None, -5 * 3600)] {
+            let got = retention_query(&c, "a", test, tz_sec, &os).unwrap();
+            let (week, mon, tz) = (got["week_ms"].as_i64().unwrap(), got["mon_ms"].as_i64().unwrap(), tz_sec * 1000);
+            let first_cohort = (now_ms() + tz + mon) / week - 7;
+            let want = q(&c, JOIN, &[&"a", &test, &tz, &(now_ms() - 9 * week), &first_cohort, &mon, &week, &os]).unwrap();
+            assert!(want.len() > 10, "{want:?}");
+            assert_eq!(got["rows"], Value::Array(want), "test={test} os={os:?} tz={tz_sec}");
+        }
+    }
+
+    /// Joining first-seen users back to their weeks took ~5 s here in debug builds; the single pass stays well under.
+    #[test]
+    fn retention_stays_fast_with_many_users() {
+        let c = db();
+        fill(&c, 60_000, 10_000, 42);
+        let t = std::time::Instant::now();
+        retention_query(&c, "a", 0, 0, &None).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    }
 }
