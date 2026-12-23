@@ -92,7 +92,8 @@ OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <key>
 | `TL_LISTEN` | `127.0.0.1:8888` | 监听地址;改端口需同步改 nginx 的 `proxy_pass` |
 | `TL_DB_PATH` | `/var/lib/telemetrylite/telemetrylite.db` | SQLite 文件 |
 | `TL_ADMIN_PASSWORD` | 首次随机生成 | 设置后每次启动都以它为准;**忘记密码就用它重置** |
-| `TL_GEOIP_AUTO_UPDATE` | `true`(脚本写入) | 自动下载并每月更新 DB-IP City Lite(约 127 MB,需能访问 `download.db-ip.com`)。想关闭设为 `false` |
+| `TL_GEOIP_AUTO_UPDATE` | `true`(脚本写入) | 自动下载并每月更新 GeoIP 库:配置了 token 时用 IP2Location LITE DB11(约 92 MB,需能访问 `www.ip2location.com`),否则用 DB-IP City Lite(约 127 MB,需能访问 `download.db-ip.com`)。想关闭设为 `false` |
+| `TL_IP2LOCATION_TOKEN` | 空 | IP2Location 下载 token(在 ip2location.com 免费注册);中国城市准得多。安装脚本加 `--ip2location-token`,会存到 `/etc/telemetrylite/ip2location.env`(仅 root 可读) |
 | `TL_GEOIP_DB` | 空 | 指定自备 mmdb;都不配则国家/城市为空 |
 | `TL_TRUSTED_PROXY` | 空 | 除回环外额外信任的反代 IP(逗号分隔);nginx 与服务同机无需设置 |
 
@@ -133,4 +134,4 @@ sudo -u telemetrylite sqlite3 /var/lib/telemetrylite/telemetrylite.db ".backup '
 - [ ] 全站 HTTPS;管理员密码足够长(脚本已对 `/api/login` 限速)
 - [ ] 定期备份
 - [ ] 隐私政策里如实说明:不存 IP、用户标识为哈希、地理位置精确到城市
-- [ ] 保留 DB-IP 署名(管理界面页脚已带)
+- [ ] 保留 IP2Location / DB-IP 署名(管理界面页脚已带)

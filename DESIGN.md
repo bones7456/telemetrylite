@@ -116,12 +116,12 @@ Verified against the Swift SDK source: the SDK posts to `{baseURL}/v2/` (or `/v2
 
 ### 4.4 GeoIP (country / region / city)
 
-- **Database: DB-IP "IP to City Lite" (mmdb).** No account or license key needed, monthly updates, CC BY 4.0 (attribution only), read directly by the `maxminddb` crate through a memory map (idle RSS stays around 10 MB). MaxMind GeoLite2 was rejected because it needs an account and a license key and its EULA imposes update obligations.
-- Size: about 127 MB unpacked. To save space point `TL_GEOIP_DB` at the Country Lite file instead; the code reads whichever of country/region/city exists.
+- **Database: IP2Location LITE DB11 (mmdb) when `TL_IP2LOCATION_TOKEN` is set, otherwise DB-IP "IP to City Lite" (mmdb).** Both update monthly and are read directly by the `maxminddb` crate through a memory map (idle RSS stays around 10 MB); IP2Location's mmdb uses the GeoLite2-City layout, so one lookup path serves both. DB-IP needs no account (CC BY 4.0) but is poor for China: it puts about 8% of Chinese IPv4 (whole carrier ranges registered at their headquarters) at "Jinrongjie" in Beijing and many Guangdong ranges at Guangzhou. On 687 real Chinese client IPs its city matched IP2Location only 28% of the time, while the domestic databases (qqwry, GeoCN, ip2region) matched 50–59%. IP2Location LITE needs a free account and token and is CC BY-SA 4.0. MaxMind GeoLite2 was rejected because it needs an account and a license key, its EULA imposes update obligations, and it has no city for over half of Chinese IPs.
+- Size: about 92 MB (IP2Location) or 127 MB (DB-IP) unpacked. To save space point `TL_GEOIP_DB` at the Country Lite file instead; the code reads whichever of country/region/city exists.
 - Default: without `TL_GEOIP_DB` or auto update, no lookup happens and the three columns are NULL.
-- Auto update (`TL_GEOIP_AUTO_UPDATE=true`): download on start if missing, then check daily and refresh when older than 30 days. The file is downloaded to a temp name, verified to open, atomically renamed and hot-reloaded. Failures are logged as warnings and never affect ingest.
+- Auto update (`TL_GEOIP_AUTO_UPDATE=true`): IP2Location is fetched as a zip with the token (`file=DB11LITEMMDB`) and the mmdb is extracted; an invalid token or exhausted download quota returns text instead of a zip, which is reported in the warning (the token itself is never logged). Download on start if missing, then check daily and refresh when older than 30 days. The file is downloaded to a temp name, verified to open, atomically renamed and hot-reloaded. Failures are logged as warnings and never affect ingest.
 - Client IP: the TCP peer, except that `X-Forwarded-For` / `X-Real-IP` are trusted only when the peer is loopback or in `TL_TRUSTED_PROXY`. Private and loopback addresses are skipped. Location attributes sent by clients are ignored. DB-IP city names often carry a district suffix (`San Francisco (South Beach)`); it is stripped on ingest, and the city breakdown strips it for older rows too, so one city is one entry.
-- Attribution: the admin UI footer and the README credit DB-IP.com.
+- Attribution: the README credits IP2Location LITE and DB-IP.com; the admin UI footer names the source in use (IP2Location LITE with a token, otherwise DB-IP) with the database build date, and shows nothing when no database is loaded.
 
 ## 5. Keys and authentication
 
@@ -174,7 +174,7 @@ Main dependencies: `axum`, `tokio`, `rusqlite` (bundled), `prost`, `serde_json`,
 
 ## 8. Configuration (environment variables)
 
-`TL_LISTEN` (default `127.0.0.1:8888`), `TL_DB_PATH` (`./telemetrylite.db`), `TL_ADMIN_PASSWORD`, `TL_GEOIP_DB`, `TL_GEOIP_AUTO_UPDATE` (default false), `TL_TRUSTED_PROXY` (extra trusted proxy IPs, no CIDR), `TL_LANG` (`zh` for Chinese log messages).
+`TL_LISTEN` (default `127.0.0.1:8888`), `TL_DB_PATH` (`./telemetrylite.db`), `TL_ADMIN_PASSWORD`, `TL_GEOIP_DB`, `TL_GEOIP_AUTO_UPDATE` (default false), `TL_IP2LOCATION_TOKEN` (auto update uses IP2Location LITE instead of DB-IP), `TL_TRUSTED_PROXY` (extra trusted proxy IPs, no CIDR), `TL_LANG` (`zh` for Chinese log messages).
 
 ## 9. Deployment and release
 

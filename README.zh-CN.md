@@ -19,7 +19,7 @@
 **从这里开始:简短的[使用手册](docs/MANUAL.zh-CN.md)**:安装、让 agent 接入 App、收集反馈、让 agent 回答你的问题。
 
 - 写入:`/k/<key>/v2/`(TelemetryDeck)、`/v1/logs`(OTLP,protobuf/JSON,支持 gzip)
-- 不存 IP;可选 GeoIP(DB-IP City Lite)解析国家/地区/城市
+- 不存 IP;可选 GeoIP(配置免费 token 时用 IP2Location LITE,否则用 DB-IP City Lite)解析国家/地区/城市
 - 管理界面:概览(活跃用户与事件、按周留存队列、App 版本随时间变化、热门事件、版本/系统/机型/语言/国家/城市分布)、新用户与回访用户、事件类型、错误、事件浏览器、API key 管理;测试事件被隐藏时有提示;支持手动刷新(默认)和可选的自动刷新,刷新只重新请求数据
 - **给 agent 用的读取 API**:每个 App 的只读 key 加自描述的 JSON API(`/r/v1`),带示例查询、带 `hint` 的结构化错误,以及紧凑的 `md` / `csv` 输出 → [docs/READ_API.zh-CN.md](docs/READ_API.zh-CN.md)
 - **一个应用,多个平台**:iOS 和 Android(以及 macOS、watchOS 等)可以共用一个应用和 key;平台筛选(取自 SDK 上报的操作系统参数)让每个页面都能只看某一个平台
@@ -74,7 +74,7 @@ sh install.sh --domain telemetry.example.com --email me@example.com   # --email 
 | 端口占用 | 默认 8888 被占用时退出并提示 `--port` |
 | 反向代理 | 指定 `--domain` 时:有 nginx → 自动配置(含登录限速)并用 certbot 申请 HTTPS;有 Caddy → 只打印配置片段,不改你的 Caddyfile;都没有 → 提示安装命令,不擅自装包 |
 
-选项:`--domain` `--email`(certbot 邮箱)`--version v0.1.0` `--port N` `--no-geoip` `--force`(已是最新也重新安装)`--rewrite-unit`(重新生成 systemd service 文件)`--lang en|zh` `--dry-run` `--yes` `--uninstall`(保留数据目录)。**以后更新,重新运行同一条命令即可**;安装完成后会打印管理界面地址和**仅显示一次**的管理员密码。
+选项:`--domain` `--email`(certbot 邮箱)`--version v0.1.0` `--port N` `--no-geoip` `--ip2location-token T`(GeoIP 改用 IP2Location LITE)`--force`(已是最新也重新安装)`--rewrite-unit`(重新生成 systemd service 文件)`--lang en|zh` `--dry-run` `--yes` `--uninstall`(保留数据目录)。**以后更新,重新运行同一条命令即可**;安装完成后会打印管理界面地址和**仅显示一次**的管理员密码。
 
 后续步骤(签发 key、接入 App、备份、排错)见 **[docs/DEPLOY.zh-CN.md](docs/DEPLOY.zh-CN.md)**。
 
@@ -102,7 +102,8 @@ git tag v0.1.7 && git push origin main v0.1.7
 | `TL_DB_PATH` | `./telemetrylite.db` | SQLite 文件 |
 | `TL_ADMIN_PASSWORD` | 首次随机生成 | 设置后每次启动都以它为准 |
 | `TL_GEOIP_DB` | 空 | mmdb 路径;不配置则不解析地理位置 |
-| `TL_GEOIP_AUTO_UPDATE` | `false` | `true` 时自动下载并每月更新 DB-IP City Lite(默认存 `./dbip-city-lite.mmdb`) |
+| `TL_GEOIP_AUTO_UPDATE` | `false` | `true` 时自动下载并每月更新 GeoIP 库:配置了 `TL_IP2LOCATION_TOKEN` 时用 IP2Location LITE DB11(默认存 `./ip2location-lite-db11.mmdb`),否则用 DB-IP City Lite(`./dbip-city-lite.mmdb`) |
+| `TL_IP2LOCATION_TOKEN` | 空 | 在 [ip2location.com](https://www.ip2location.com) 免费注册取得的下载 token。IP2Location 对中国城市准得多(DB-IP 会把大量运营商地址定到北京金融街 Jinrongjie) |
 | `TL_TRUSTED_PROXY` | 空 | 额外受信反代 IP(逗号分隔);回环地址始终受信,用于读取 `X-Forwarded-For` |
 
 ## 接入
@@ -171,4 +172,4 @@ CI 在发布任何东西之前都会跑同一套回归测试(见 [DESIGN.zh-CN.m
 
 ## 许可证
 
-MIT。IP 地理位置数据来自 [DB-IP.com](https://db-ip.com)(CC BY 4.0)。
+MIT。本产品包含来自 [ip2location.com](https://www.ip2location.com) 的 IP2Location LITE 数据(CC BY-SA 4.0);未配置 IP2Location token 时,IP 地理位置数据来自 [DB-IP.com](https://db-ip.com)(CC BY 4.0)。

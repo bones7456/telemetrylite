@@ -116,12 +116,12 @@ CREATE INDEX signal_app_type ON signal(app_id, type, ts);
 
 ### 4.4 GeoIP(国家 / 地区 / 城市)
 
-- **数据库:DB-IP "IP to City Lite"(mmdb)。** 无需账号和 license key,每月更新,CC BY 4.0(仅需署名),由 `maxminddb` 通过内存映射直接读取(空载 RSS 约 10 MB)。没有选 MaxMind GeoLite2:它需要账号和 license key,EULA 还有更新义务。
-- 体积:解压后约 127 MB。想省空间可把 `TL_GEOIP_DB` 指向 Country Lite;代码读取 country/region/city 中存在的字段。
+- **数据库:配置了 `TL_IP2LOCATION_TOKEN` 时用 IP2Location LITE DB11(mmdb),否则用 DB-IP "IP to City Lite"(mmdb)。** 两者都每月更新,由 `maxminddb` 通过内存映射直接读取(空载 RSS 约 10 MB);IP2Location 的 mmdb 沿用 GeoLite2-City 的结构,两者走同一套查询代码。DB-IP 无需账号(CC BY 4.0),但中国数据差:约 8% 的中国 IPv4(运营商按总部登记的整段地址)被定到北京"Jinrongjie"(金融街),大量广东地址被定到广州。在 687 个真实中国客户端 IP 上,它的城市与 IP2Location 一致的只有 28%,国内库(纯真、GeoCN、ip2region)为 50–59%。IP2Location LITE 需免费注册取得 token,许可为 CC BY-SA 4.0。没有选 MaxMind GeoLite2:它需要账号和 license key,EULA 还有更新义务,且一半以上中国 IP 没有城市。
+- 体积:解压后约 92 MB(IP2Location)或 127 MB(DB-IP)。想省空间可把 `TL_GEOIP_DB` 指向 Country Lite;代码读取 country/region/city 中存在的字段。
 - 默认:不配置 `TL_GEOIP_DB` 也不开自动更新时,不做解析,三列为 NULL。
-- 自动更新(`TL_GEOIP_AUTO_UPDATE=true`):启动时没有库就下载,之后每天检查,超过 30 天就更新。先下载到临时文件,确认能打开后原子重命名并热加载。失败只记 warn,不影响收数。
+- 自动更新(`TL_GEOIP_AUTO_UPDATE=true`):IP2Location 用 token 下载 zip(`file=DB11LITEMMDB`)后解出 mmdb;token 无效或下载次数用完时对方返回文字而不是 zip,内容会写进 warn(日志里不出现 token)。启动时没有库就下载,之后每天检查,超过 30 天就更新。先下载到临时文件,确认能打开后原子重命名并热加载。失败只记 warn,不影响收数。
 - 客户端 IP:取 TCP 对端地址;仅当对端是回环地址或在 `TL_TRUSTED_PROXY` 中时,才信任 `X-Forwarded-For` / `X-Real-IP`。私网和回环地址跳过。客户端自报的位置属性不采信。DB-IP 的城市名常带区县后缀(`San Francisco (South Beach)`),入库时去掉;城市分布在统计时对旧数据也去掉后缀,保证同一座城市只算一项。
-- 署名:管理界面页脚和 README 标注 DB-IP.com。
+- 署名:README 标注 IP2Location LITE 与 DB-IP.com;管理界面页脚显示当前所用的数据源(有 token 时为 IP2Location LITE,否则为 DB-IP)和库的构建日期,没加载库时不显示。
 
 ## 5. Key 与认证
 
@@ -174,7 +174,7 @@ scripts/         install.sh(服务器安装)、deploy.sh(从源码部署)、rele
 
 ## 8. 配置(环境变量)
 
-`TL_LISTEN`(默认 `127.0.0.1:8888`)、`TL_DB_PATH`(`./telemetrylite.db`)、`TL_ADMIN_PASSWORD`、`TL_GEOIP_DB`、`TL_GEOIP_AUTO_UPDATE`(默认 false)、`TL_TRUSTED_PROXY`(额外受信的反代 IP,不支持 CIDR)、`TL_LANG`(`zh` 时日志为中文)。
+`TL_LISTEN`(默认 `127.0.0.1:8888`)、`TL_DB_PATH`(`./telemetrylite.db`)、`TL_ADMIN_PASSWORD`、`TL_GEOIP_DB`、`TL_GEOIP_AUTO_UPDATE`(默认 false)、`TL_IP2LOCATION_TOKEN`(自动更新改用 IP2Location LITE)、`TL_TRUSTED_PROXY`(额外受信的反代 IP,不支持 CIDR)、`TL_LANG`(`zh` 时日志为中文)。
 
 ## 9. 部署与发布
 

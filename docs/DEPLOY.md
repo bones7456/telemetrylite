@@ -92,7 +92,8 @@ Use `sudo systemctl edit telemetrylite` to add `[Service]` + `Environment=...`, 
 | `TL_LISTEN` | `127.0.0.1:8888` | Listen address; if you change the port, update nginx's `proxy_pass` too |
 | `TL_DB_PATH` | `/var/lib/telemetrylite/telemetrylite.db` | SQLite file |
 | `TL_ADMIN_PASSWORD` | random on first start | If set, it is applied on every start; **use it to reset a forgotten password** |
-| `TL_GEOIP_AUTO_UPDATE` | `true` (written by the script) | Downloads and monthly refreshes DB-IP City Lite (about 127 MB; needs access to `download.db-ip.com`). Set `false` to disable |
+| `TL_GEOIP_AUTO_UPDATE` | `true` (written by the script) | Downloads and monthly refreshes the GeoIP database: IP2Location LITE DB11 when a token is configured (about 92 MB; needs access to `www.ip2location.com`), otherwise DB-IP City Lite (about 127 MB; needs `download.db-ip.com`). Set `false` to disable |
+| `TL_IP2LOCATION_TOKEN` | empty | IP2Location download token (free account at ip2location.com); much more accurate for cities in China. Pass `--ip2location-token` to the install script, which keeps it in `/etc/telemetrylite/ip2location.env` (root only) |
 | `TL_GEOIP_DB` | empty | Use your own mmdb; without it (and without auto update) country/city stay empty |
 | `TL_TRUSTED_PROXY` | empty | Extra trusted reverse-proxy IPs besides loopback (comma-separated); not needed when nginx runs on the same host |
 
@@ -133,4 +134,4 @@ Live logs: `sudo journalctl -u telemetrylite -f`.
 - [ ] HTTPS everywhere; a long admin password (the script already rate-limits `/api/login`)
 - [ ] Regular backups
 - [ ] Say so in your privacy policy: IPs are not stored, user identifiers are hashed, location is accurate to city level
-- [ ] Keep the DB-IP attribution (already in the admin UI footer)
+- [ ] Keep the IP2Location / DB-IP attribution (already in the admin UI footer)

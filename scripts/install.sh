@@ -13,12 +13,15 @@
 set -eu
 
 REPO="${TL_REPO:-__REPO__}"
-DOMAIN=""; EMAIL=""; VERSION="latest"; PORT=8888; GEOIP=true; BIN=""
+DOMAIN=""; EMAIL=""; VERSION="latest"; PORT=8888; GEOIP=true; BIN=""; I2L_TOKEN=""
 DRY=0; YES=0; UNINSTALL=0; FORCE=0; REWRITE=0; GEOIP_SET=0; LANG_SET=0
 BIN_PATH=/usr/local/bin/telemetrylite
 L=en
 case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in zh*) L=zh;; esac
 UNIT=/etc/systemd/system/telemetrylite.service
+# The IP2Location token lives in a root-only file, pulled in by a drop-in (systemctl show would reveal Environment= to any user).
+I2L_DROPIN=/etc/systemd/system/telemetrylite.service.d/ip2location.conf
+I2L_ENV=/etc/telemetrylite/ip2location.env
 NGINX_CONF=/etc/nginx/conf.d/telemetrylite.conf
 DATA=/var/lib/telemetrylite
 
@@ -36,6 +39,9 @@ usage() {
   --version V    安装指定版本,如 v0.1.0(默认最新)
   --port N       服务监听 127.0.0.1:N(默认 8888)
   --no-geoip     不启用 GeoIP 自动下载
+  --ip2location-token T
+                 GeoIP 改用 IP2Location LITE(中国城市准得多;在 ip2location.com 免费注册取得 token)。
+                 不给则用 DB-IP。升级时不给会保留已配置的 token
   --bin PATH     使用本地二进制而不是下载(从源码部署时用)
   --lang en|zh   输出语言(默认按系统语言,否则英文)
   --force        即使已是最新版本也重新安装并重启
@@ -53,6 +59,9 @@ Usage: install.sh [options]
   --version V    install a specific version, e.g. v0.1.0 (default: latest)
   --port N       listen on 127.0.0.1:N (default 8888)
   --no-geoip     do not enable automatic GeoIP download
+  --ip2location-token T
+                 use IP2Location LITE for GeoIP (much more accurate for cities in China; get a token by
+                 signing up for free at ip2location.com). Without it DB-IP is used; an upgrade keeps a configured token
   --bin PATH     use a local binary instead of downloading (for source deployments)
   --lang en|zh   output language (default: from your locale, else English)
   --force        reinstall and restart even if the installed version is already the latest
@@ -66,8 +75,8 @@ USAGE_EN
 
 while [ $# -gt 0 ]; do
   case $1 in
-    --domain|--email|--version|--port|--bin|--lang) [ $# -ge 2 ] || die "$1 needs a value" "$1 需要一个参数"; v=$2
-      case $1 in --domain) DOMAIN=$v;; --email) EMAIL=$v;; --version) VERSION=$v;; --port) PORT=$v;; --bin) BIN=$v;;
+    --domain|--email|--version|--port|--bin|--lang|--ip2location-token) [ $# -ge 2 ] || die "$1 needs a value" "$1 需要一个参数"; v=$2
+      case $1 in --domain) DOMAIN=$v;; --email) EMAIL=$v;; --version) VERSION=$v;; --port) PORT=$v;; --bin) BIN=$v;; --ip2location-token) I2L_TOKEN=$v;;
         --lang) case $v in en|zh) L=$v; LANG_SET=1;; *) die "--lang must be en or zh" "--lang 只能是 en 或 zh";; esac;; esac
       shift 2;;
     --no-geoip) GEOIP=false; GEOIP_SET=1; shift;;
@@ -87,6 +96,7 @@ case $DOMAIN in *[!A-Za-z0-9.-]*) die "the domain contains illegal characters" "
 case $EMAIL  in *[!A-Za-z0-9.@_+-]*) die "the email contains illegal characters" "邮箱含非法字符";; esac
 case $PORT   in ''|*[!0-9]*) die "the port must be a number" "端口必须是数字";; esac
 case $VERSION in *[!A-Za-z0-9._-]*) die "the version contains illegal characters" "版本号含非法字符";; esac
+case $I2L_TOKEN in *[!A-Za-z0-9]*) die "the IP2Location token contains illegal characters" "IP2Location token 含非法字符";; esac
 
 # ---------- Environment detection / 环境探测 ----------
 [ "$(uname -s)" = Linux ] || die "Linux only (detected $(uname -s))" "仅支持 Linux(检测到 $(uname -s))"
@@ -152,7 +162,7 @@ if [ "$UNINSTALL" = 1 ]; then
   [ "$DRY" = 1 ] && exit 0
   if [ "$INIT" = systemd ]; then
     $SUDO systemctl disable --now telemetrylite 2>/dev/null || true
-    $SUDO rm -f "$UNIT"; $SUDO systemctl daemon-reload
+    $SUDO rm -f "$UNIT" "$I2L_DROPIN" "$I2L_ENV"; $SUDO systemctl daemon-reload
   fi
   $SUDO rm -f /usr/local/bin/telemetrylite /usr/local/bin/telemetrylite.prev
   if [ -f "$NGINX_CONF" ]; then $SUDO rm -f "$NGINX_CONF"; $SUDO nginx -t >/dev/null 2>&1 && $SUDO systemctl reload nginx || true; fi
@@ -245,6 +255,9 @@ fi
 say "Will do:" "将执行:"
 say "  - install the binary to /usr/local/bin/telemetrylite (a copy of the current one is kept as telemetrylite.prev)" "  - 安装二进制到 /usr/local/bin/telemetrylite(当前版本会备份为 telemetrylite.prev)"
 if [ "$INIT" = systemd ]; then
+  if [ -n "$I2L_TOKEN" ]; then
+    say "  - GeoIP source: IP2Location LITE (token stored in $I2L_ENV, readable by root only)" "  - GeoIP 数据源:IP2Location LITE(token 存于 $I2L_ENV,仅 root 可读)"
+  fi
   if [ "$MODE" = install ]; then
     say "  - create the system user telemetrylite, the data directory $DATA and the service $UNIT (listening on 127.0.0.1:$PORT, GeoIP auto download=$GEOIP)" "  - 创建系统用户 telemetrylite、数据目录 $DATA、服务 $UNIT(监听 127.0.0.1:$PORT,GeoIP 自动下载=$GEOIP)"
   else
@@ -321,7 +334,7 @@ fi
 if [ "$INIT" != systemd ]; then
   say ""
   say "No systemd detected, run the process under your own supervisor, for example:" "未检测到 systemd,请自行托管进程,例如:"
-  say "  mkdir -p /var/lib/telemetrylite && cd /var/lib/telemetrylite && TL_LISTEN=127.0.0.1:$PORT TL_DB_PATH=./telemetrylite.db TL_GEOIP_AUTO_UPDATE=$GEOIP TL_LANG=$L /usr/local/bin/telemetrylite"
+  say "  mkdir -p /var/lib/telemetrylite && cd /var/lib/telemetrylite && TL_LISTEN=127.0.0.1:$PORT TL_DB_PATH=./telemetrylite.db TL_GEOIP_AUTO_UPDATE=$GEOIP${I2L_TOKEN:+ TL_IP2LOCATION_TOKEN=<token>} TL_LANG=$L /usr/local/bin/telemetrylite"
   say "On first start it logs the admin password once (or set TL_ADMIN_PASSWORD)." "首次启动会在日志里打印一次管理员密码(或设置 TL_ADMIN_PASSWORD)。"
   exit 0
 fi
@@ -343,6 +356,14 @@ if [ "$MODE" = upgrade ] && [ -f "$UNIT" ]; then
   elif ! cmp -s "$TMP/unit.new" "$UNIT"; then
     say "Note: $UNIT differs from what this installer would write (hand edits or an older installer). It was kept as is. Use --rewrite-unit to regenerate it; for custom settings prefer: systemctl edit telemetrylite" "提示:$UNIT 与当前安装脚本生成的内容不同(手动修改过,或来自旧版脚本),已保持不变。如需重新生成请加 --rewrite-unit;自定义设置建议用 systemctl edit telemetrylite"
   fi
+fi
+if [ -n "$I2L_TOKEN" ]; then
+  $SUDO mkdir -p "$(dirname "$I2L_ENV")" "$(dirname "$I2L_DROPIN")"
+  ( umask 077; printf 'TL_IP2LOCATION_TOKEN=%s\n' "$I2L_TOKEN" > "$TMP/i2l.env" )
+  $SUDO install -m 600 "$TMP/i2l.env" "$I2L_ENV"
+  printf '[Service]\nEnvironmentFile=%s\n' "$I2L_ENV" > "$TMP/i2l.conf"
+  $SUDO install -m 644 "$TMP/i2l.conf" "$I2L_DROPIN"
+  say "✔ GeoIP will use IP2Location LITE (downloaded in the background after the restart)" "✔ GeoIP 将使用 IP2Location LITE(重启后在后台下载)"
 fi
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable telemetrylite >/dev/null 2>&1

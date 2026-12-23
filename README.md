@@ -19,7 +19,7 @@ Not replaced: Airtable as a spreadsheet you edit by hand (views, formulas, linke
 **Start here: the short [user manual](docs/MANUAL.md)**: install, let an agent connect your app, collect feedback, let an agent answer your questions.
 
 - Ingest: `/k/<key>/v2/` (TelemetryDeck) and `/v1/logs` (OTLP, protobuf or JSON, gzip supported)
-- Never stores IP addresses; optional GeoIP (DB-IP City Lite) resolves country / region / city
+- Never stores IP addresses; optional GeoIP (IP2Location LITE with a free token, otherwise DB-IP City Lite) resolves country / region / city
 - Admin UI: overview (active users and events, weekly retention cohorts, app versions over time, top events, breakdowns by app version / OS / device / locale / country / city), new vs returning users, event types, errors, event browser, API key management; a hint when test-mode events are hidden; manual refresh (default) or optional auto refresh that only re-fetches data
 - **One app, several platforms**: iOS and Android (and macOS, watchOS, …) can share one app and key; a platform filter (taken from the SDK's operating-system parameter) narrows every page to one platform
 - **Read API for agents**: per-app read-only keys and a self-describing JSON API (`/r/v1`) with example queries, structured errors with hints and compact `md` / `csv` output → [docs/READ_API.md](docs/READ_API.md)
@@ -73,7 +73,7 @@ The script inspects the environment first, then picks how to deploy:
 | Port in use | Exits if the default 8888 is taken and suggests `--port` |
 | Reverse proxy | With `--domain`: nginx → configured automatically (with login rate limiting) and certbot obtains HTTPS; Caddy → prints a snippet only, never edits your Caddyfile; neither → tells you how to install nginx, never installs packages on its own |
 
-Options: `--domain`, `--email` (certbot email), `--version v0.1.0`, `--port N`, `--no-geoip`, `--force` (reinstall even if up to date), `--rewrite-unit` (regenerate the systemd service file), `--lang en|zh`, `--dry-run`, `--yes`, `--uninstall` (keeps the data directory). **To update later, re-run the same command.** On a fresh install the script prints the admin UI URL and the admin password, **shown only once**.
+Options: `--domain`, `--email` (certbot email), `--version v0.1.0`, `--port N`, `--no-geoip`, `--ip2location-token T` (use IP2Location LITE for GeoIP), `--force` (reinstall even if up to date), `--rewrite-unit` (regenerate the systemd service file), `--lang en|zh`, `--dry-run`, `--yes`, `--uninstall` (keeps the data directory). **To update later, re-run the same command.** On a fresh install the script prints the admin UI URL and the admin password, **shown only once**.
 
 Next steps (issuing keys, connecting apps, backups, troubleshooting): **[docs/DEPLOY.md](docs/DEPLOY.md)**.
 
@@ -101,7 +101,8 @@ To deploy from source to your own server: `./scripts/deploy.sh you@server [domai
 | `TL_DB_PATH` | `./telemetrylite.db` | SQLite file |
 | `TL_ADMIN_PASSWORD` | random on first start | If set, it is applied on every start |
 | `TL_GEOIP_DB` | empty | Path to an mmdb file; GeoIP is disabled when unset |
-| `TL_GEOIP_AUTO_UPDATE` | `false` | `true` downloads DB-IP City Lite and refreshes it monthly (stored as `./dbip-city-lite.mmdb` by default) |
+| `TL_GEOIP_AUTO_UPDATE` | `false` | `true` downloads the GeoIP database and refreshes it monthly: IP2Location LITE DB11 when `TL_IP2LOCATION_TOKEN` is set (stored as `./ip2location-lite-db11.mmdb`), otherwise DB-IP City Lite (`./dbip-city-lite.mmdb`) |
+| `TL_IP2LOCATION_TOKEN` | empty | Download token from a free [ip2location.com](https://www.ip2location.com) account. IP2Location is far more accurate for cities in China (DB-IP puts many carrier ranges at Jinrongjie, Beijing) |
 | `TL_TRUSTED_PROXY` | empty | Extra trusted reverse-proxy IPs (comma-separated); loopback is always trusted, used to read `X-Forwarded-For` |
 
 ## Connecting apps
@@ -170,4 +171,4 @@ CI runs the same regression test before anything is published (see [DESIGN.md](D
 
 ## License
 
-MIT. IP geolocation data comes from [DB-IP.com](https://db-ip.com) (CC BY 4.0).
+MIT. This product includes IP2Location LITE data available from [ip2location.com](https://www.ip2location.com) (CC BY-SA 4.0), or IP geolocation data from [DB-IP.com](https://db-ip.com) (CC BY 4.0) when no IP2Location token is configured.

@@ -5,7 +5,7 @@
   scripts/regress.py --base http://127.0.0.1:8888 --password PW    # test an instance that is already running
 
 Options: --host HEADER   send this Host header (testing through nginx)
-         --geoip-db PATH --spawn: also run the GeoIP checks with this mmdb file (DB-IP City Lite)
+         --geoip-db PATH --spawn: also run the GeoIP checks with this mmdb file (IP2Location LITE DB11 or DB-IP City Lite)
          --geo           with --base: run the GeoIP checks (the server needs GeoIP and must trust this client)
          --nginx         with --base: run the checks that only make sense behind the nginx the installer sets up
 Exit status 0 = all checks passed.
@@ -639,9 +639,10 @@ def run():
         def geo(ip, hn="x-forwarded-for", t="g"):
             td([{"clientUser": f"{t}-{ip}", "sessionID": "g", "type": f"geo-{t}-{ip}", "payload": {}}], extra={hn: ip}); time.sleep(0.4)
             e = req("GET", f"/api/apps/{app}/events?limit=50&type=" + urllib.parse.quote(f"geo-{t}-{ip}"))[1]; return (e[0]["country"], e[0]["city"]) if e else None
-        for ip, want in [("8.8.8.8", ("US", "Mountain View")), ("114.114.114.114", ("CN", "Jinan")), ("1.1.1.1", ("AU", "Sydney")), ("212.58.244.20", ("GB", "London")),
-                         ("185.199.108.153", ("US", "San Francisco")), ("2606:4700:4700::1111", ("US", "San Francisco"))]:
-            got = geo(ip); check(f"{ip} -> {want[0]}/{want[1]}", got == want, str(got))
+        # DB-IP and IP2Location disagree on some cities; accept either
+        for ip, want in [("8.8.8.8", ("US", {"Mountain View"})), ("114.114.114.114", ("CN", {"Jinan", "Nanjing"})), ("1.1.1.1", ("AU", {"Sydney", "Brisbane"})),
+                         ("212.58.244.20", ("GB", {"London"})), ("2620:fe::fe", ("US", {"Berkeley"}))]:
+            got = geo(ip); check(f"{ip} -> {want[0]}/{'|'.join(sorted(want[1]))}", bool(got) and got[0] == want[0] and got[1] in want[1], str(got))
         check("private IP gives no location", geo("10.0.0.5") == (None, None)); check("garbage header gives no location", geo("not-an-ip") == (None, None))
         check("first address of an X-Forwarded-For chain wins", (geo("1.2.4.8, 8.8.8.8") or [None])[0] == "CN")
         check("X-Real-IP is used", (geo("114.114.114.114", "x-real-ip", "r") or [None])[0] == "CN")

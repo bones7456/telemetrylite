@@ -62,7 +62,8 @@ async fn main() {
     let listen = env("TL_LISTEN").unwrap_or_else(|| "127.0.0.1:8888".into());
     let db_path = env("TL_DB_PATH").unwrap_or_else(|| "./telemetrylite.db".into());
     let auto_update = env("TL_GEOIP_AUTO_UPDATE").is_some_and(|v| v == "true" || v == "1");
-    let geo_path = env("TL_GEOIP_DB").map(PathBuf::from).or_else(|| auto_update.then(|| "./dbip-city-lite.mmdb".into()));
+    let geo_source = env("TL_IP2LOCATION_TOKEN").map_or(geo::Source::DbIp, |token| geo::Source::Ip2Location { token });
+    let geo_path = env("TL_GEOIP_DB").map(PathBuf::from).or_else(|| auto_update.then(|| geo_source.default_path().into()));
     let trusted = env("TL_TRUSTED_PROXY").map(|v| v.split(',').filter_map(|i| i.trim().parse().ok()).collect()).unwrap_or_default();
 
     let conn = db::open(&db_path).unwrap_or_else(|e| panic!("{}: {e}", i18n::tr("failed to open the database", "打开数据库失败")));
@@ -76,7 +77,7 @@ async fn main() {
     let keys = admin::load_keys(&conn).unwrap_or_else(|e| panic!("{}: {e}", i18n::tr("failed to load API keys", "加载 key 失败")));
 
     let (tx, writer) = db::spawn_writer(db_path.clone());
-    let geo = Arc::new(geo::Geo::new(geo_path));
+    let geo = Arc::new(geo::Geo::new(geo_path, geo_source));
     if auto_update {
         tokio::spawn(geo::auto_update(geo.clone()));
     }
@@ -84,10 +85,11 @@ async fn main() {
 
     let state = Arc::new(AppState { tx, keys: RwLock::new(keys), db_path, read_rate: Mutex::new(HashMap::new()), record_rate: Mutex::new(HashMap::new()), record_budget: Arc::new(tokio::sync::Semaphore::new(records::QUEUE_KB)), read_slots: tokio::sync::Semaphore::new(4), db: Mutex::new(conn), geo, trusted, salt, sessions: Mutex::new(HashMap::new()) });
 
-    // the page footer shows the running version
+    // the page footer shows the running version and the GeoIP source with its build date (which changes on a hot reload)
     let index = Arc::new(include_str!("../web/index.html").replace("__VERSION__", env!("CARGO_PKG_VERSION")));
+    let footer_geo = state.geo.clone();
     let app = Router::new()
-        .route("/", axum::routing::get(move || { let page = index.clone(); async move { Html(page.to_string()) } }))
+        .route("/", axum::routing::get(move || { let page = index.replace("__GEO__", &footer_geo.credit_html()); async move { Html(page) } }))
         // TelemetryDeck SDK:把 baseURL 设为 https://host/k/<key>/
         .route("/k/{key}/v2/", post(ingest::td_key))
         .route("/k/{key}/v2/namespace/{ns}/", post(ingest::td_key_ns))
