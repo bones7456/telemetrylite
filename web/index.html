@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TelemetryLite</title>
 <style>
-:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--fg:#1c2330;--mute:#6b7585;--line:#e3e7ee;--accent:#2f6fed;--bar:#cfe0ff;--danger:#d23b3b;--warn:#b45309;--warnbg:rgba(245,158,11,.13);--hover:rgba(0,0,0,.10)}
-@media(prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1a2029;--fg:#e6e9ef;--mute:#8f9aac;--line:#2a3340;--accent:#6b9bff;--bar:#27406e;--danger:#ff7676;--warn:#fbbf24;--warnbg:rgba(251,191,36,.12);--hover:rgba(255,255,255,.18)}}
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--fg:#1c2330;--mute:#6b7585;--line:#e3e7ee;--accent:#2f6fed;--bar:#cfe0ff;--danger:#d23b3b;--ok:#1a7f37;--warn:#b45309;--warnbg:rgba(245,158,11,.13);--hover:rgba(0,0,0,.10)}
+@media(prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1a2029;--fg:#e6e9ef;--mute:#8f9aac;--line:#2a3340;--accent:#6b9bff;--bar:#27406e;--danger:#ff7676;--ok:#3fb950;--warn:#fbbf24;--warnbg:rgba(251,191,36,.12);--hover:rgba(255,255,255,.18)}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 a{color:var(--accent);text-decoration:none;cursor:pointer}
@@ -39,7 +39,7 @@ h2{margin:0 0 16px;font-size:20px}h3{margin:0 0 12px;font-size:15px;font-weight:
 input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:0 10px;height:32px}
 input[type=checkbox]{height:auto;padding:0;margin:0}
 label:has(>input[type=checkbox]){display:inline-flex;align-items:center;gap:6px}
-button{cursor:pointer}button.p{background:var(--accent);border-color:var(--accent);color:#fff}button.d{color:var(--danger)}
+button{cursor:pointer}button.p{background:var(--accent);border-color:var(--accent);color:#fff}button.p.ok{background:var(--ok);border-color:var(--ok)}button.p.err{background:var(--danger);border-color:var(--danger)}button:disabled{opacity:.65;cursor:default}button.d{color:var(--danger)}
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--mute);font-weight:600}td.m{font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all}
 pre{background:var(--bg);padding:10px;border-radius:6px;overflow:auto;font-size:12px;margin:8px 0}
@@ -98,8 +98,8 @@ const I18N = {
     sysParams: n => `System parameters (${n})`,
     markTitle: 'Mark parameter', markKeyPh: 'Parameter, e.g. tier', markCommonPh: 'Common value, e.g. free', markLettersPh: 'Letters (optional), e.g. purchased=P, grandfathered=G',
     markHint: 'On the events page the value of this custom parameter is written as a letter in the user\'s square (the common value gets none), with a filter by value. Letters default to the value\'s first letter. Leave the parameter empty to turn it off.',
-    markClash: (l, vs) => `${vs.join(', ')} would share the letter ${l}`, markAll: k => `All ${k}`, markNone: 'not set',
-    basicInfo: 'General', retention: 'Data retention', daysUnit: 'days', save: 'Save', appId: 'App ID: ',
+    markClash: (l, vs) => `${vs.join(', ')} would share the letter ${l}`, markAll: k => `All ${k}`, markNone: 'not set', markBadKey: 'The parameter name cannot contain " or \\',
+    basicInfo: 'General', retention: 'Data retention', daysUnit: 'days', save: 'Save', saving: 'Saving…', saved: 'Saved', saveFailed: 'Save failed', appId: 'App ID: ',
     writeKeys: 'Write API keys (write-only, cannot read data)', keyLabelPh: 'Name, e.g. ios-prod', labelRequired: 'A name is required.', issueKey: 'Issue new key',
     colLabel: 'Name', colPrefix: 'Prefix', colCreated: 'Created', revoked: 'Revoked', revoke: 'Revoke',
     revokeConfirm: 'Clients using this key will no longer be able to report. Continue?',
@@ -233,8 +233,8 @@ Steps:
     sysParams: n => `系统参数 (${n})`,
     markTitle: '标记参数', markKeyPh: '参数名,如 tier', markCommonPh: '常见值,如 free', markLettersPh: '字母(可选),如 purchased=P, grandfathered=G',
     markHint: '事件页把这个自定义参数的值写成用户色块里的一个字母(常见值不写),并可按值筛选。字母默认取值的首字母。参数名留空即关闭。',
-    markClash: (l, vs) => `${vs.join('、')} 都会是 ${l}`, markAll: k => `全部 ${k}`, markNone: '未设置',
-    basicInfo: '基本信息', retention: '数据保留', daysUnit: '天', save: '保存', appId: 'App ID: ',
+    markClash: (l, vs) => `${vs.join('、')} 都会是 ${l}`, markAll: k => `全部 ${k}`, markNone: '未设置', markBadKey: '参数名不能包含 " 或 \\',
+    basicInfo: '基本信息', retention: '数据保留', daysUnit: '天', save: '保存', saving: '保存中…', saved: '已保存', saveFailed: '保存失败', appId: 'App ID: ',
     writeKeys: '写入 API key(只能写入,不能读取)', keyLabelPh: '名称,如 ios-prod', labelRequired: '名称必填。', issueKey: '签发新 key',
     colLabel: '名称', colPrefix: '前缀', colCreated: '创建时间', revoked: '已吊销', revoke: '吊销',
     revokeConfirm: '吊销后使用该 key 的客户端将无法上报,确定?',
@@ -866,6 +866,27 @@ async function tablesView(app, tid, sub) {
 const TABLE_TABS = [['records', 'tRecords'], ['summary', 'tSummary'], ['fields', 'tFields'], ['manage', 'tManage']];
 const KINDS = ['text', 'long_text', 'number', 'rating', 'single_select', 'multi_select', 'checkbox', 'date', 'email', 'url'];
 const isSelect = k => k === 'single_select' || k === 'multi_select';
+// A Save button that says what happened: "Saving…" while the request runs, then "✓ Saved" for 2 s, or "Save failed" with
+// the reason as tooltip. On success the page is re-rendered to show the stored values; the "Saved" state carries over to the
+// new page's button with the same key.
+let savedFlash = null;
+function saveButton(key, fn) {
+  const b = h('button', { class: 'p' }, t('save'));
+  const show = (state, label, title = '') => { b.className = state ? 'p ' + state : 'p'; b.textContent = label; b.title = title; };
+  if (savedFlash?.key === key && Date.now() < savedFlash.until) {
+    show('ok', '✓ ' + t('saved'));
+    setTimeout(() => show('', t('save')), savedFlash.until - Date.now());
+  }
+  b.addEventListener('click', async () => {
+    if (b.disabled) return;
+    b.disabled = true; show('', t('saving'));
+    try { await fn(); savedFlash = { key, until: Date.now() + 2000 }; await route(); }
+    catch (e) { if (e.message !== 'unauth') { show('err', t('saveFailed'), /^\d+$/.test(e.message) ? 'HTTP ' + e.message : e.message); setTimeout(() => show('', t('save')), 3000); } }
+    finally { b.disabled = false; }
+  });
+  return b;
+}
+
 // Shows a failed save on the control itself (red border, message as tooltip and in `msg`) instead of a dialog.
 const saveWith = async (el, msg, fn) => {
   try { await fn(); el.style.borderColor = ''; el.title = ''; if (msg) msg.textContent = ''; return true; }
@@ -1029,7 +1050,7 @@ async function tableManage(app, tb, base, test, body) {
   const from = h('select', {}, others.map(x => h('option', { value: x.id }, `${tableName(x)} (${x.record_count})`)));
   const mergeBtn = h('button', { onclick: () => { const o = others.find(x => x.id === from.value); if (o && confirm(t('mergeConfirm', tableName(o), tableName(tb)))) act(mergeBtn, () => api('POST', `${base}/merge`, { from: o.id })); } }, t('mergeIn'));
   const days = h('input', { type: 'number', min: 0, value: tb.retention_days || 0, style: 'width:90px' });
-  const saveDays = h('button', { class: 'p', onclick: () => act(saveDays, () => api('PATCH', base, { retention_days: +days.value })) }, t('save'));
+  const saveDays = saveButton(`${base}:days`, () => api('PATCH', base, { retention_days: +days.value }));
   const delBtn = h('button', { class: 'd', onclick: async () => { if (confirm(t('deleteTableConfirm', tableName(tb), tb.record_count))) { await api('DELETE', base); location.hash = `#/app/${app.id}/tables`; } } }, t('deleteTable'));
   fill(body, msg,
     h('div', { class: 'card' }, h('h3', {}, t('namesTitle')),
@@ -1055,7 +1076,7 @@ async function settingsView(app) {
   // Warn as you type when two values would share a letter (values seen in the last 90 days plus those given letters here).
   const checkMarks = () => {
     const a = { mark_common: mCommon.value.trim(), mark_letters: mLetters.value }, map = markMap(a);
-    mWarn.replaceChildren(...markClashes(a, map, [...(mKey.value.trim() === app.mark_key ? mSeen : []), ...Object.keys(map)]).map(([l, vs]) => h('div', {}, '⚠ ' + t('markClash', l, vs))));
+    mWarn.replaceChildren(...(/["\\]/.test(mKey.value) ? [h('div', {}, '⚠ ' + t('markBadKey'))] : []), ...markClashes(a, map, [...(mKey.value.trim() === app.mark_key ? mSeen : []), ...Object.keys(map)]).map(([l, vs]) => h('div', {}, '⚠ ' + t('markClash', l, vs))));
   };
   [mKey, mCommon, mLetters].forEach(x => x.addEventListener('input', checkMarks));
   checkMarks();
@@ -1123,11 +1144,11 @@ async function settingsView(app) {
   };
   return appShell(app, 'settings',
     h('div', { class: 'card' }, h('h3', {}, t('basicInfo')), h('div', { class: 'row' }, name, t('retention'), days, t('daysUnit'),
-      h('button', { class: 'p', onclick: async () => { await api('PATCH', `/apps/${app.id}`, { name: name.value, retention_days: +days.value }); route(); } }, t('save'))),
+      saveButton(`${app.id}:basic`, () => api('PATCH', `/apps/${app.id}`, { name: name.value, retention_days: +days.value }))),
       h('div', { class: 'mute' }, t('appId'), app.id)),
     h('div', { class: 'card' }, h('h3', {}, t('markTitle')),
       h('div', { class: 'row' }, mKey, mCommon, mLetters,
-        h('button', { class: 'p', onclick: async () => { await api('PATCH', `/apps/${app.id}`, { mark_key: mKey.value, mark_common: mCommon.value, mark_letters: mLetters.value }); route(); } }, t('save'))),
+        saveButton(`${app.id}:mark`, () => api('PATCH', `/apps/${app.id}`, { mark_key: mKey.value, mark_common: mCommon.value, mark_letters: mLetters.value }))),
       mWarn, h('div', { class: 'mute' }, t('markHint'))),
     h('div', { class: 'card' }, h('h3', {}, t('writeKeys')),
       h('div', { class: 'row' }, label, h('button', { class: 'p', onclick: mk }, t('issueKey')), labelErr), fresh,
@@ -1141,7 +1162,7 @@ async function settingsView(app) {
       h('div', { class: 'row', style: 'margin:8px 0 0' }, h('button', { class: 'p', onclick: copyAnalysis }, t('agentCopy')), aCopied, h('span', { class: 'sp' }), aNote))),
     h('div', { class: 'card' }, h('h3', {}, t('recordsTitle')),
       h('div', { class: 'row' }, h('label', {}, autoCreate, ' ', t('autoCreate')), t('recordLimit'), recLimit, t('bytesLimit'), recMb, t('mbUnit'),
-        h('button', { class: 'p', onclick: async () => { await api('PATCH', `/apps/${app.id}`, { auto_create_tables: autoCreate.checked, record_limit: +recLimit.value, record_bytes_limit: Math.round(+recMb.value * 1048576) }); route(); } }, t('save'))),
+        saveButton(`${app.id}:records`, () => api('PATCH', `/apps/${app.id}`, { auto_create_tables: autoCreate.checked, record_limit: +recLimit.value, record_bytes_limit: Math.round(+recMb.value * 1048576) }))),
       h('div', { class: 'mute' }, t('recordsHint'))),
     h('div', { class: 'card' }, h('h3', {}, t('danger')),
       h('button', { class: 'd', onclick: async () => { if (confirm(t('deleteConfirm', app.name))) { await api('DELETE', `/apps/${app.id}`); location.hash = '#/'; } } }, t('deleteApp'))));
