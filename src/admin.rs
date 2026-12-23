@@ -11,7 +11,7 @@ use axum::{
     routing::{delete, get, patch, post, put},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, ToSql, types::{Value as SqlValue, ValueRef}};
+use rusqlite::{Connection, OptionalExtension, ToSql, types::{Value as SqlValue, ValueRef}};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{collections::HashMap, sync::Arc};
@@ -91,6 +91,7 @@ pub fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/keys/{id}", delete(key_revoke))
         .route("/api/apps/{id}/summary", get(summary))
         .route("/api/apps/{id}/platforms", get(platforms))
+        .route("/api/apps/{id}/mark-values", get(mark_values))
         .route("/api/apps/{id}/stats", get(stats))
         .route("/api/apps/{id}/event-types", get(event_types))
         .route("/api/apps/{id}/users", get(users))
@@ -168,7 +169,8 @@ async fn apps_list(State(st): S) -> R {
 }
 
 async fn app_get(State(st): S, Path(id): Path<String>) -> R {
-    let rows = with_db(&st, move |c| q(c, "SELECT id, name, created_at, retention_days, record_limit, record_bytes_limit, auto_create_tables FROM app WHERE id=?", &[&id])).await?;
+    let rows = with_db(&st, move |c| q(c, "SELECT id, name, created_at, retention_days, record_limit, record_bytes_limit, auto_create_tables,
+        mark_key, mark_common, mark_letters FROM app WHERE id=?", &[&id])).await?;
     rows.into_iter().next().map(Json).ok_or(E(StatusCode::NOT_FOUND))
 }
 
@@ -180,6 +182,23 @@ struct AppBody {
     record_limit: Option<i64>,
     record_bytes_limit: Option<i64>,
     auto_create_tables: Option<bool>,
+    /// The mark parameter (see `db::MARK_V4`); an empty string clears it.
+    mark_key: Option<String>,
+    mark_common: Option<String>,
+    mark_letters: Option<String>,
+}
+
+/// A mark setting: trimmed, empty = NULL. The key goes into a JSON path, so it may not contain `"` or `\`.
+fn mark_setting(v: String, max: usize, is_key: bool) -> Result<Option<String>, E> {
+    let v = v.trim().to_string();
+    if v.chars().count() > max || (is_key && v.contains(['"', '\\'])) { return Err(E(StatusCode::BAD_REQUEST)); }
+    Ok(Some(v).filter(|v| !v.is_empty()))
+}
+
+/// The JSON path of the app's mark parameter, or None when the app has none.
+fn mark_path(c: &Connection, app_id: &str) -> rusqlite::Result<Option<String>> {
+    let key: Option<String> = c.query_row("SELECT mark_key FROM app WHERE id=?", [app_id], |r| r.get(0)).optional()?.flatten();
+    Ok(key.map(|k| format!("$.\"{k}\"")))
 }
 
 async fn app_create(State(st): S, Json(b): Json<AppBody>) -> R {
@@ -192,7 +211,15 @@ async fn app_create(State(st): S, Json(b): Json<AppBody>) -> R {
 }
 
 async fn app_update(State(st): S, Path(id): Path<String>, Json(b): Json<AppBody>) -> R {
+    let marks = [("mark_key", b.mark_key.map(|v| mark_setting(v, 100, true)).transpose()?),
+                 ("mark_common", b.mark_common.map(|v| mark_setting(v, 200, false)).transpose()?),
+                 ("mark_letters", b.mark_letters.map(|v| mark_setting(v, 1000, false)).transpose()?)];
     with_db(&st, move |c| {
+        for (col, v) in marks {
+            if let Some(v) = v {
+                c.execute(&format!("UPDATE app SET {col}=? WHERE id=?"), rusqlite::params![v, id])?;
+            }
+        }
         if let Some(n) = b.name.filter(|n| !n.trim().is_empty()) {
             c.execute("UPDATE app SET name=? WHERE id=?", [&n, &id])?;
         }
@@ -344,6 +371,18 @@ async fn platforms(State(st): S, Path(id): Path<String>) -> R {
     Ok(Json(Value::Array(rows)))
 }
 
+/// Values of the app's mark parameter seen in the last 90 days (live and test data), for the events page's filter and legend.
+async fn mark_values(State(st): S, Path(id): Path<String>) -> R {
+    let since = now_ms() - 90 * 86_400_000;
+    let rows = with_db(&st, move |c| {
+        let Some(path) = mark_path(c, &id)? else { return Ok(vec![]) };
+        q(c, "SELECT v, COUNT(DISTINCT user_hash) users, COUNT(*) events FROM
+                (SELECT CAST(json_extract(payload, ?3) AS TEXT) v, user_hash FROM signal WHERE app_id=?1 AND ts>=?2)
+              WHERE v IS NOT NULL AND v <> '' GROUP BY v ORDER BY users DESC LIMIT 20", &[&id, &since, &path])
+    }).await?;
+    Ok(Json(Value::Array(rows)))
+}
+
 async fn event_types(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<String, String>>) -> R {
     let Win { since, test, os, .. } = win(&p);
     let rows = with_db(&st, move |c| q(c,
@@ -427,12 +466,18 @@ async fn events(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<St
     let os = platform(&p);
     // One user's events (a hash or its first characters), e.g. from a record in the Tables page.
     let user = p.get("user").filter(|u| !u.is_empty() && u.len() <= 64 && u.bytes().all(|b| b.is_ascii_hexdigit())).map(|u| u.to_ascii_lowercase());
-    let rows = with_db(&st, move |c| q(c,
+    // One value of the app's mark parameter; ignored when the app has none.
+    let mark = p.get("mark").filter(|m| !m.is_empty() && m.chars().count() <= 200).cloned();
+    let rows = with_db(&st, move |c| {
+        let path = if mark.is_some() { mark_path(c, &id)? } else { None };
+        let mark = mark.filter(|_| path.is_some());
+        q(c,
         "SELECT id, ts, type, user_hash, session_id, float_value, is_test, app_version, os, os_version,
                 device_model, locale, country, city, payload
          FROM signal WHERE app_id=?1 AND (?2 IS NULL OR instr(lower(type), lower(?2)) > 0) AND (?3 IS NULL OR id<?3) AND (?5 IS NULL OR os = ?5)
-           AND (?6 IS NULL OR substr(user_hash, 1, length(?6)) = ?6)
-         ORDER BY id DESC LIMIT ?4", &[&id, &kind, &before, &limit, &os, &user])).await?;
+           AND (?6 IS NULL OR substr(user_hash, 1, length(?6)) = ?6) AND (?7 IS NULL OR CAST(json_extract(payload, ?8) AS TEXT) = ?7)
+         ORDER BY id DESC LIMIT ?4", &[&id, &kind, &before, &limit, &os, &user, &mark, &path])
+    }).await?;
     Ok(Json(Value::Array(rows)))
 }
 

@@ -19,7 +19,7 @@ main:has(.wide){max-width:min(1800px,100%)}
 body:has(.wide) header{padding-inline:16px}
 .kvs{display:flex;flex-wrap:wrap;gap:0 16px}.kvs>div{min-width:0}.kvs>details{flex-basis:100%}
 td.nw{white-space:nowrap}
-.uc{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:8px;vertical-align:-2px}a.uc{cursor:pointer}.utz{font-size:12px;margin-left:22px}.end{margin-top:12px;font-size:13px;text-align:center}.uchip{margin-left:25px} /* under the table's squares: card border 1 + padding 16 + cell padding 8 */
+.uc{display:inline-block;width:16px;height:16px;border-radius:3px;margin-right:8px;vertical-align:-3px;font:700 11px/16px system-ui,sans-serif;text-align:center;font-style:normal}a.uc{cursor:pointer}.utz{font-size:12px;margin-left:24px}.mlg b{margin-right:3px}.end{margin-top:12px;font-size:13px;text-align:center}.uchip{margin-left:25px} /* under the table's squares: card border 1 + padding 16 + cell padding 8 */
 td.rec{white-space:pre-wrap;word-break:break-word;max-width:420px;vertical-align:top}
 footer{text-align:center;color:var(--mute);font-size:12px;padding:24px}
 h2{margin:0 0 16px;font-size:20px}h3{margin:0 0 12px;font-size:15px;font-weight:600}
@@ -96,6 +96,9 @@ const I18N = {
     loadMore: 'Load more', filterPh: 'Filter by event name (fuzzy match)', filterHint: 'Includes test data',
     colTime: 'Time', colEvent: 'Event', colEnv: 'Environment', colParams: 'Parameters',
     sysParams: n => `System parameters (${n})`,
+    markTitle: 'Mark parameter', markKeyPh: 'Parameter, e.g. tier', markCommonPh: 'Common value, e.g. free', markLettersPh: 'Letters (optional), e.g. purchased=P, grandfathered=G',
+    markHint: 'On the events page the value of this custom parameter is written as a letter in the user\'s square (the common value gets none), with a filter by value. Letters default to the value\'s first letter. Leave the parameter empty to turn it off.',
+    markClash: (l, vs) => `${vs.join(', ')} would share the letter ${l}`, markAll: k => `All ${k}`, markNone: 'not set',
     basicInfo: 'General', retention: 'Data retention', daysUnit: 'days', save: 'Save', appId: 'App ID: ',
     writeKeys: 'Write API keys (write-only, cannot read data)', keyLabelPh: 'Name, e.g. ios-prod', labelRequired: 'A name is required.', issueKey: 'Issue new key',
     colLabel: 'Name', colPrefix: 'Prefix', colCreated: 'Created', revoked: 'Revoked', revoke: 'Revoke',
@@ -228,6 +231,9 @@ Steps:
     loadMore: '加载更多', filterPh: '按事件名过滤(模糊匹配)', filterHint: '含测试数据',
     colTime: '时间', colEvent: '事件', colEnv: '环境', colParams: '参数',
     sysParams: n => `系统参数 (${n})`,
+    markTitle: '标记参数', markKeyPh: '参数名,如 tier', markCommonPh: '常见值,如 free', markLettersPh: '字母(可选),如 purchased=P, grandfathered=G',
+    markHint: '事件页把这个自定义参数的值写成用户色块里的一个字母(常见值不写),并可按值筛选。字母默认取值的首字母。参数名留空即关闭。',
+    markClash: (l, vs) => `${vs.join('、')} 都会是 ${l}`, markAll: k => `全部 ${k}`, markNone: '未设置',
     basicInfo: '基本信息', retention: '数据保留', daysUnit: '天', save: '保存', appId: 'App ID: ',
     writeKeys: '写入 API key(只能写入,不能读取)', keyLabelPh: '名称,如 ios-prod', labelRequired: '名称必填。', issueKey: '签发新 key',
     colLabel: '名称', colPrefix: '前缀', colCreated: '创建时间', revoked: '已吊销', revoke: '吊销',
@@ -699,17 +705,37 @@ async function errorsView(app) {
 const osLabel = r => !r.os_version ? r.os : /^\d/.test(r.os_version) ? `${r.os || ''} ${r.os_version}`.trim() : r.os_version;
 
 // Custom parameters are shown inline; TelemetryDeck.* system parameters are collapsed.
-function params(json) {
+// The mark parameter is left out: its value is the letter in the user's square.
+function params(json, hide) {
   let o; try { o = JSON.parse(json); } catch { return json; }
   const custom = [], sys = [];
-  for (const kv of Object.entries(o)) (kv[0].startsWith('TelemetryDeck.') ? sys : custom).push(kv);
+  for (const kv of Object.entries(o)) if (kv[0] !== hide) (kv[0].startsWith('TelemetryDeck.') ? sys : custom).push(kv);
   const line = ([k, v]) => h('div', {}, h('span', { class: 'mute' }, k + ': '), v);
   return h('div', { class: 'kvs' }, custom.map(line),
     sys.length ? h('details', {}, h('summary', { class: 'mute' }, t('sysParams', sys.length)), sys.map(([k, v]) => line([k.slice(14), v]))) : null);
 }
 
 // A user's colour, derived from their hash so all of one user's events share it.
-const userColor = hash => `hsl(${parseInt(hash.slice(0, 6), 16) % 360} ${55 + parseInt(hash[6], 16) % 3 * 10}% ${45 + parseInt(hash[7], 16) % 3 * 8}%)`;
+const userHsl = hash => [parseInt(hash.slice(0, 6), 16) % 360, 55 + parseInt(hash[6], 16) % 3 * 10, 45 + parseInt(hash[7], 16) % 3 * 8];
+const userColor = hash => { const [H, S, L] = userHsl(hash); return `hsl(${H} ${S}% ${L}%)`; };
+// Black or white, whichever contrasts more with the user's colour (WCAG relative luminance; 0.179 is where both are equal).
+function inkOn(hash) {
+  const [H, S, L] = userHsl(hash), l = L / 100, a = S / 100 * Math.min(l, 1 - l);
+  const ch = n => { const k = (n + H / 30) % 12, c = l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+  return 0.2126 * ch(0) + 0.7152 * ch(8) + 0.0722 * ch(4) > 0.179 ? '#000' : '#fff';
+}
+
+// The app's mark parameter (Settings): a value's letter, '' for the common value or when the event has no value.
+// "value=L, value=L" overrides the default, the value's first letter.
+const markMap = app => Object.fromEntries((app.mark_letters || '').split(',').map(x => x.split('=').map(y => y.trim())).filter(([v, l]) => v && l));
+const markLetter = (app, map, v) => v == null || v === '' || String(v) === app.mark_common ? '' : ([...(map[v] || String(v))][0] || '').toUpperCase();
+const markOf = (app, r) => { if (!app.mark_key) return undefined; try { return JSON.parse(r.payload)[app.mark_key]; } catch { return undefined; } };
+// Values that would get the same letter.
+const markClashes = (app, map, values) => {
+  const by = {};
+  for (const v of new Set(values)) { const l = markLetter(app, map, v); if (l) (by[l] ||= []).push(v); }
+  return Object.entries(by).filter(([, vs]) => vs.length > 1);
+};
 
 // The user's own clock, under each event's time. The zone comes from the SDK's Device.timeZone (an IANA name from Android,
 // whole hours such as "UTC+5" or "UTC--5" from iOS), else is guessed from the country (one zone) or the city (a zone's own city).
@@ -756,29 +782,35 @@ function userTime(r) {
 }
 
 async function eventsView(app) {
-  let kind = '', user = '', rows = [], seq = 0, timer;
+  let kind = '', user = '', mark = '', rows = [], seq = 0, timer;
+  const mmap = markMap(app), mvals = app.mark_key ? await api('GET', `/apps/${app.id}/mark-values`) : [];
   try { kind = sessionStorage.getItem('evfilter') || ''; sessionStorage.removeItem('evfilter'); user = sessionStorage.getItem('evuser') || ''; sessionStorage.removeItem('evuser'); } catch {}
   const tbody = h('tbody'), more = h('button', {}, t('loadMore')), end = h('div', { class: 'mute end' }), type = h('input', { placeholder: t('filterPh'), value: kind }), status = h('span', { class: 'mute' });
   const load = async (reset, force) => {
     const before = !reset && rows.length ? `&before=${rows.at(-1).id}` : '';
     const my = ++seq;
-    const page = await api('GET', `/apps/${app.id}/events?limit=100&type=${encodeURIComponent(kind)}&user=${user}&platform=${encodeURIComponent(curQ(app).platform || '')}${before}`);
+    const page = await api('GET', `/apps/${app.id}/events?limit=100&type=${encodeURIComponent(kind)}&user=${user}&platform=${encodeURIComponent(curQ(app).platform || '')}&mark=${encodeURIComponent(mark)}${before}`);
     // On refresh, leave the DOM alone when nothing is new so expanded parameters stay open (new events always have a larger id).
     if (my !== seq) return; // a newer request (e.g. the next keystroke) owns the table
     if (reset && !force && rows.length && page[0]?.id === rows[0].id) return;
     if (reset) { rows = []; tbody.replaceChildren(); }
     rows.push(...page);
     for (const r of page) tbody.append(h('tr', {},
-      h('td', { class: 'nw' }, r.user_hash ? h('a', { class: 'uc', title: `${r.user_hash}\n${t(user ? 'ucAll' : 'ucOnly')}`, style: `background:${userColor(r.user_hash)}`,
-        onclick: () => setUser(user ? '' : r.user_hash) }) : h('i', { class: 'uc' }), when(r.ts), r.is_test ? ' 🧪' : '', userTime(r)), h('td', { class: 'nw' }, r.type),
+      h('td', { class: 'nw' }, r.user_hash ? square(r.user_hash, markOf(app, r), { title: `${r.user_hash}\n${t(user ? 'ucAll' : 'ucOnly')}`, onclick: () => setUser(user ? '' : r.user_hash) }) : h('i', { class: 'uc' }), when(r.ts), r.is_test ? ' 🧪' : '', userTime(r)), h('td', { class: 'nw' }, r.type),
       // Device on one line, place on the next; neither wraps, so a long parameter can't squeeze this column into a narrow strip.
       h('td', { class: 'mute nw' }, h('div', {}, [r.app_version, osLabel(r), r.device_model].filter(Boolean).join(' · ')),
         r.country ? h('div', {}, [countryName(r.country), cityName(r.city)].filter(Boolean).join(' / ')) : null),
-      h('td', { class: 'm' }, r.payload === '{}' ? '' : params(r.payload))));
+      h('td', { class: 'm' }, r.payload === '{}' ? '' : params(r.payload, app.mark_key))));
     more.style.display = page.length < 100 ? 'none' : '';
     // Fewer than a full page: everything that matches is shown.
     end.textContent = page.length < 100 ? t(rows.length ? 'noMore' : 'noData') : '';
+    if (user) showUser();
   };
+  // The user's square, with the letter of the event's mark value; the tooltip names the value.
+  function square(hash, v, props) {
+    const tip = app.mark_key ? `\n${app.mark_key}: ${v ?? t('markNone')}` : '';
+    return h(props.onclick ? 'a' : 'i', { ...props, class: 'uc', title: (props.title || hash) + tip, style: `background:${userColor(hash)};color:${inkOn(hash)}` }, markLetter(app, mmap, v));
+  }
   await load(true, true);
   status.textContent = t('updatedAt', nowLabel());
   const controls = refreshControls(() => load(true), status);
@@ -786,11 +818,17 @@ async function eventsView(app) {
   more.addEventListener('click', () => load(false));
   // The user filter combines with the event-name and platform filters; a pending keystroke search is folded into this load.
   const userChip = h('span', { class: 'mute uchip' });
-  const showUser = () => (userChip.style.display = user ? '' : 'none', userChip.replaceChildren(...(user ? [h('i', { class: 'uc', style: `background:${userColor(user)}` }), t('onlyUser', user.slice(0, 8)), ' ',
+  // The chip's square carries the user's latest mark value (the first loaded row is their latest event).
+  const showUser = () => (userChip.style.display = user ? '' : 'none', userChip.replaceChildren(...(user ? [square(user, rows[0]?.user_hash?.startsWith(user) ? markOf(app, rows[0]) : undefined, {}), t('onlyUser', user.slice(0, 8)), ' ',
     h('a', { onclick: () => setUser('') }, '✕')] : [])));
   function setUser(u) { user = u; clearTimeout(timer); kind = type.value.trim(); showUser(); load(true, true); }
   showUser();
-  return appShell(app, 'events', h('div', { class: 'row' }, userChip, type, platformSelect(app, () => load(true, true)), h('span', { class: 'mute' }, t('filterHint')), h('span', { class: 'sp' }), ...controls),
+  // Filter by mark value, and a legend of the letters in use.
+  const markSel = mvals.length ? h('select', { 'aria-label': app.mark_key, onchange: e => { mark = e.target.value; clearTimeout(timer); kind = type.value.trim(); load(true, true); } },
+    h('option', { value: '' }, t('markAll', app.mark_key)), ...mvals.map(x => h('option', { value: x.v }, x.v))) : null;
+  const legend = mvals.filter(x => markLetter(app, mmap, x.v)).map(x => h('span', {}, h('b', {}, markLetter(app, mmap, x.v)), x.v));
+  return appShell(app, 'events', h('div', { class: 'row' }, userChip, type, platformSelect(app, () => load(true, true)), markSel, h('span', { class: 'mute' }, t('filterHint')),
+      legend.length ? h('span', { class: 'mute mlg' }, ...legend.flatMap((x, i) => i ? [' · ', x] : [x])) : null, h('span', { class: 'sp' }), ...controls),
     h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {}, h('thead', {}, h('tr', {}, ['colTime', 'colEvent', 'colEnv', 'colParams'].map(x => h('th', {}, t(x))))), tbody)), more, end);
 }
 
@@ -1011,6 +1049,16 @@ const agentPrompt = (app, key) => t('agentPrompt').split('<SERVER_URL>').join(lo
 async function settingsView(app) {
   const name = h('input', { value: app.name }), days = h('input', { type: 'number', value: app.retention_days, style: 'width:90px' });
   const autoCreate = h('input', { type: 'checkbox', checked: app.auto_create_tables ? true : false });
+  const mKey = h('input', { placeholder: t('markKeyPh'), value: app.mark_key || '', maxlength: 100, style: 'width:150px' }), mCommon = h('input', { placeholder: t('markCommonPh'), value: app.mark_common || '', maxlength: 200, style: 'width:170px' });
+  const mLetters = h('input', { placeholder: t('markLettersPh'), value: app.mark_letters || '', maxlength: 1000, style: 'flex:1;min-width:260px' }), mWarn = h('div', { class: 'mute', style: 'color:var(--danger)' });
+  const mSeen = app.mark_key ? (await api('GET', `/apps/${app.id}/mark-values`)).map(x => x.v) : [];
+  // Warn as you type when two values would share a letter (values seen in the last 90 days plus those given letters here).
+  const checkMarks = () => {
+    const a = { mark_common: mCommon.value.trim(), mark_letters: mLetters.value }, map = markMap(a);
+    mWarn.replaceChildren(...markClashes(a, map, [...(mKey.value.trim() === app.mark_key ? mSeen : []), ...Object.keys(map)]).map(([l, vs]) => h('div', {}, '⚠ ' + t('markClash', l, vs))));
+  };
+  [mKey, mCommon, mLetters].forEach(x => x.addEventListener('input', checkMarks));
+  checkMarks();
   const recLimit = h('input', { type: 'number', min: 1, value: app.record_limit, style: 'width:110px' }), recMb = h('input', { type: 'number', min: 1, value: Math.round(app.record_bytes_limit / 1048576), style: 'width:90px' });
   // The key name is required; it defaults to the current local time, e.g. "2026-11-08 06:20".
   const stamp = () => { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
@@ -1077,6 +1125,10 @@ async function settingsView(app) {
     h('div', { class: 'card' }, h('h3', {}, t('basicInfo')), h('div', { class: 'row' }, name, t('retention'), days, t('daysUnit'),
       h('button', { class: 'p', onclick: async () => { await api('PATCH', `/apps/${app.id}`, { name: name.value, retention_days: +days.value }); route(); } }, t('save'))),
       h('div', { class: 'mute' }, t('appId'), app.id)),
+    h('div', { class: 'card' }, h('h3', {}, t('markTitle')),
+      h('div', { class: 'row' }, mKey, mCommon, mLetters,
+        h('button', { class: 'p', onclick: async () => { await api('PATCH', `/apps/${app.id}`, { mark_key: mKey.value, mark_common: mCommon.value, mark_letters: mLetters.value }); route(); } }, t('save'))),
+      mWarn, h('div', { class: 'mute' }, t('markHint'))),
     h('div', { class: 'card' }, h('h3', {}, t('writeKeys')),
       h('div', { class: 'row' }, label, h('button', { class: 'p', onclick: mk }, t('issueKey')), labelErr), fresh,
       h('table', { class: 'keys' }, h('thead', {}, h('tr', {}, ['colLabel', 'colPrefix', 'colCreated', ''].map(x => h('th', {}, x && t(x))))), keysBody),

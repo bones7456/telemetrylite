@@ -36,10 +36,18 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
 
 /// Database schema version, stored in `PRAGMA user_version`.
 /// Version 1 is the schema of every release up to 0.1.8; version 2 adds `api_key.kind` ('write' or 'read'); version 3 adds
-/// tables and records (DESIGN.md §10). To change the schema, bump this and append a
+/// tables and records (DESIGN.md §10); version 4 adds the app's mark parameter (`app.mark_*`, shown on the events page). To change the schema, bump this and append a
 /// step to `MIGRATIONS` (step N upgrades version N to N+1); existing databases are migrated on start.
-pub const SCHEMA_VERSION: i64 = 3;
-const MIGRATIONS: &[&str] = &["ALTER TABLE api_key ADD COLUMN kind TEXT NOT NULL DEFAULT 'write'", RECORDS_V3];
+pub const SCHEMA_VERSION: i64 = 4;
+const MIGRATIONS: &[&str] = &["ALTER TABLE api_key ADD COLUMN kind TEXT NOT NULL DEFAULT 'write'", RECORDS_V3, MARK_V4];
+
+/// The mark parameter: a custom parameter (e.g. `tier`) whose value is written as a letter in the user's square on the events
+/// page. `mark_common` is the value that gets no letter; `mark_letters` is "value=L, value=L" (other values use their first letter).
+const MARK_V4: &str = "
+ALTER TABLE app ADD COLUMN mark_key TEXT;
+ALTER TABLE app ADD COLUMN mark_common TEXT;
+ALTER TABLE app ADD COLUMN mark_letters TEXT;
+";
 
 const RECORDS_V3: &str = "
 CREATE TABLE record_table (
@@ -259,11 +267,25 @@ mod tests {
         c.execute_batch("PRAGMA user_version = 2").unwrap();
         c.execute("INSERT INTO app(id,name,created_at) VALUES('a','n',1)", []).unwrap();
         init(&c).unwrap();
-        assert_eq!(version(&c), 3);
+        assert_eq!(version(&c), SCHEMA_VERSION);
         let (limit, auto): (i64, i64) = c.query_row("SELECT record_limit, auto_create_tables FROM app", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((limit, auto), (100_000, 1));
         init(&c).unwrap(); // a restart runs no step twice
-        assert_eq!(version(&c), 3);
+        assert_eq!(version(&c), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn version_3_database_gets_an_unset_mark_parameter() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(MIGRATIONS[0]).unwrap();
+        c.execute_batch(MIGRATIONS[1]).unwrap();
+        c.execute_batch("PRAGMA user_version = 3").unwrap();
+        c.execute("INSERT INTO app(id,name,created_at) VALUES('a','n',1)", []).unwrap();
+        init(&c).unwrap();
+        assert_eq!(version(&c), 4);
+        let key: Option<String> = c.query_row("SELECT mark_key FROM app", [], |r| r.get(0)).unwrap();
+        assert_eq!(key, None);
     }
 
     #[test]

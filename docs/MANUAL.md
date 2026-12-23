@@ -54,6 +54,8 @@ Ask follow-up questions in the same session; the agent keeps the key and the con
 
 The admin UI has the same data at a glance: **Overview** (users, events, retention, versions, breakdowns), **Users**, **Events** (raw events), **Event types**, **Errors**, **Tables** (feedback and survey records with summaries, filters and CSV export; see [RECORDS.md](RECORDS.md)) and **Settings**. Every page has a time range, live vs test data, and a platform filter when the app has several platforms.
 
+To tell kinds of users apart on the **Events** page (free vs paid, say), set a **mark parameter** in Settings: the name of a custom parameter your app sends with every event (e.g. `tier`), its common value (e.g. `free`), and optionally letters such as `purchased=P, grandfathered=G`. Each event then shows its value as a letter in the user's coloured square (none for the common value or when the event lacks the parameter), with a legend and a filter by value.
+
 ## Tips
 
 - **Keys are shown once.** If one is lost, issue a new one and revoke the old one. A write key ends up inside your app, so treat it as public: it can only send data. Keep read keys private.

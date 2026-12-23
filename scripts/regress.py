@@ -217,6 +217,24 @@ def run():
     evil = "x' OR '1'='1"; check("a hostile platform value is only data (no SQL injection)", g("stats", evil)["totals"]["users"] == 0 and g("stats")["totals"]["users"] == 5)
     req("DELETE", f"/api/apps/{pa}")
 
+    print("== mark parameter (letter in the user's square, filter by value)")
+    ma = req("POST", "/api/apps", {"name": "Marks"})[1]["id"]; mk = req("POST", f"/api/apps/{ma}/keys", {"label": "mark"})[1]["key"]
+    check("no mark parameter = no values", req("GET", f"/api/apps/{ma}/mark-values")[1] == [])
+    mb = [sig("f1", "E", "iOS", "1", {"tier": "free"}), sig("f2", "E", "iOS", "1", {"tier": "free"}), sig("p1", "E", "iOS", "1", {"tier": "purchased"}),
+          sig("g1", "E", "iOS", "1", {"tier": "grandfathered"}), sig("o1", "E", "iOS", "1"), sig("n1", "E", "iOS", "1", {"tier": 3})]
+    check("signals with a tier are accepted", req("POST", f"/k/{mk}/v2/", mb)[0] == 200); time.sleep(1.5)
+    check("a key with a quote is refused", req("PATCH", f"/api/apps/{ma}", {"mark_key": 'ti"er'})[0] == 400)
+    check("mark settings are saved", req("PATCH", f"/api/apps/{ma}", {"mark_key": " tier ", "mark_common": "free", "mark_letters": "grandfathered=G"})[0] == 200
+          and {k: req("GET", f"/api/apps/{ma}")[1][k] for k in ("mark_key", "mark_common", "mark_letters")} == {"mark_key": "tier", "mark_common": "free", "mark_letters": "grandfathered=G"})
+    mv = {x["v"]: x["users"] for x in req("GET", f"/api/apps/{ma}/mark-values")[1]}
+    check("mark-values lists each value with its users (numbers as text, no empty value)", mv == {"free": 2, "purchased": 1, "grandfathered": 1, "3": 1}, str(mv))
+    mev = lambda v: {e["user_hash"] for e in req("GET", f"/api/apps/{ma}/events?limit=50&mark={urllib.parse.quote(v)}")[1]}
+    check("events?mark= filters by value", len(mev("purchased")) == 1 and len(mev("free")) == 2 and len(mev("3")) == 1)
+    check("a hostile mark value is only data", mev("x' OR '1'='1") == set() and len(mev("")) == 6)
+    check("clearing the parameter turns the filter off", req("PATCH", f"/api/apps/{ma}", {"mark_key": ""})[0] == 200 and req("GET", f"/api/apps/{ma}")[1]["mark_key"] is None
+          and len(mev("purchased")) == 6 and req("GET", f"/api/apps/{ma}/mark-values")[1] == [])
+    req("DELETE", f"/api/apps/{ma}")
+
     print("== read API (read keys, /r/v1)")
     def rd(path, k, method="GET", extra=None):   # no session cookie: only the read key authenticates
         c = http.client.HTTPConnection(u.hostname, u.port, timeout=20)
