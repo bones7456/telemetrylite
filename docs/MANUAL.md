@@ -59,7 +59,7 @@ To tell kinds of users apart on the **Events** page (free vs paid, say), set a *
 ## Tips
 
 - **Keys are shown once.** If one is lost, issue a new one and revoke the old one. A write key ends up inside your app, so treat it as public: it can only send data. Keep read keys private.
-- **Test data stays apart.** Debug builds send test events and records; switch to "Test data" to see them.
+- **Test data stays apart.** Debug builds send test events and records; switch to "Test data" to see them. **Events** shows both at first (🧪 marks test data), with a choice to leave test data out or show only that.
 - **Robots and test devices in the live data?** On **Events**, click the user's square, then **Mark as test user**. That user's events, old and new, count as test data; tick **Also mark every identical device** to cover a whole fleet (same model and screen resolution), e.g. the devices an app store runs automatic checks on. **Settings → Test data** lists the rules and removes them.
 - **Privacy.** IP addresses are never stored and users are anonymous hashes; don't put personal data into event parameters.
 - **Something doesn't arrive?** Ask the agent that integrated it to check the HTTP status of the test request (`401` wrong key, `503` busy, retry), or see [Troubleshooting](DEPLOY.md#troubleshooting).

@@ -551,6 +551,8 @@ async fn events(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<St
     let user = p.get("user").filter(|u| !u.is_empty() && u.len() <= 64 && u.bytes().all(|b| b.is_ascii_hexdigit())).map(|u| u.to_ascii_lowercase());
     // One value of the app's mark parameter; ignored when the app has none.
     let mark = p.get("mark").filter(|m| !m.is_empty() && m.chars().count() <= 200).cloned();
+    // 0 = live only, 1 = test only, otherwise both.
+    let test = p.get("test").and_then(|t| t.parse::<i64>().ok()).filter(|t| matches!(t, 0 | 1));
     let rows = with_db(&st, move |c| {
         let path = if mark.is_some() { mark_path(c, &id)? } else { None };
         let mark = mark.filter(|_| path.is_some());
@@ -559,7 +561,8 @@ async fn events(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<St
                 device_model, locale, country, city, payload
          FROM signal WHERE app_id=?1 AND (?2 IS NULL OR instr(lower(type), lower(?2)) > 0) AND (?3 IS NULL OR id<?3) AND (?5 IS NULL OR os = ?5)
            AND (?6 IS NULL OR substr(user_hash, 1, length(?6)) = ?6) AND (?7 IS NULL OR CAST(json_extract(payload, ?8) AS TEXT) = ?7)
-         ORDER BY id DESC LIMIT ?4", &[&id, &kind, &before, &limit, &os, &user, &mark, &path])
+           AND (?9 IS NULL OR is_test = ?9)
+         ORDER BY id DESC LIMIT ?4", &[&id, &kind, &before, &limit, &os, &user, &mark, &path, &test])
     }).await?;
     Ok(Json(Value::Array(rows)))
 }

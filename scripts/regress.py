@@ -263,6 +263,8 @@ def run():
     check("new events follow the rules", tlive() == 2, str(tflags()))
     rl = req("GET", f"/api/apps/{ta}/test-rules")[1]
     check("the rules are listed with users and events", [(r["device_model"], r["users"], r["events"]) for r in rl] == [("Fake", 3, 3), (None, 1, 2)] and rl[1]["user_device"] == "Pixel 6", str(rl))
+    split = lambda t: [e["is_test"] for e in req("GET", f"/api/apps/{ta}/events?limit=100{t}")[1]]
+    check("events filter by live and test data", split("&test=0") == [0] * 2 and split("&test=1") == [1] * 6 and len(split("")) == len(split("&test=")) == 8, str(split("")))
     check("statistics leave them out", req("GET", f"/api/apps/{ta}/stats?days=7")[0] == 200 and sum(x["events"] for x in req("GET", f"/api/apps/{ta}/event-types?days=7")[1]) == 2)
     check("another app cannot remove a rule", req("DELETE", f"/api/apps/{app}/test-rules/{rl[0]['id']}")[0] == 200 and len(req("GET", f"/api/apps/{ta}/test-rules")[1]) == 2)
     for r in rl: req("DELETE", f"/api/apps/{ta}/test-rules/{r['id']}")

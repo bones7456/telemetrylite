@@ -95,7 +95,7 @@ const I18N = {
     colType: 'Event', colUsers: 'Users', colEvents: 'Events', colLast: 'Last seen',
     errorsTitle: 'Errors over time', errId: 'Error', errCategory: 'Category', errMessage: 'Message', noErrors: 'No errors in this range.',
     errorsNote: 'Counts the SDK\'s preset TelemetryDeck.Error.occurred events.',
-    loadMore: 'Load more', filterPh: 'Filter by event name (fuzzy match)', filterHint: 'Includes test data',
+    loadMore: 'Load more', filterPh: 'Filter by event name (fuzzy match)', withTest: 'With test data', liveOnly: 'Without test data', testOnly: 'Test data only',
     colTime: 'Time', colEvent: 'Event', colEnv: 'Environment', colParams: 'Parameters',
     sysParams: n => `System parameters (${n})`,
     testMark: 'Mark as test user', testUnmark: 'Remove test mark', testByRule: 'Test data by device rule',
@@ -236,7 +236,7 @@ Steps:
     colType: '事件', colUsers: '用户', colEvents: '事件数', colLast: '最近一次',
     errorsTitle: '错误趋势', errId: '错误', errCategory: '类别', errMessage: '信息', noErrors: '这个时间范围内没有错误。',
     errorsNote: '统计 SDK 预设的 TelemetryDeck.Error.occurred 事件。',
-    loadMore: '加载更多', filterPh: '按事件名过滤(模糊匹配)', filterHint: '含测试数据',
+    loadMore: '加载更多', filterPh: '按事件名过滤(模糊匹配)', withTest: '含测试数据', liveOnly: '不含测试数据', testOnly: '仅测试数据',
     colTime: '时间', colEvent: '事件', colEnv: '环境', colParams: '参数',
     sysParams: n => `系统参数 (${n})`,
     testMark: '标为测试用户', testUnmark: '取消测试标记', testByRule: '已按设备规则标为测试',
@@ -796,14 +796,16 @@ function userTime(r) {
 }
 
 async function eventsView(app) {
-  let kind = '', user = '', mark = '', rows = [], seq = 0, timer;
+  let kind = '', user = '', mark = '', test = '', rows = [], seq = 0, timer;
   const mmap = markMap(app), mvals = app.mark_key ? await api('GET', `/apps/${app.id}/mark-values`) : [];
-  try { kind = sessionStorage.getItem('evfilter') || ''; sessionStorage.removeItem('evfilter'); user = sessionStorage.getItem('evuser') || ''; sessionStorage.removeItem('evuser'); } catch {}
+  try { kind = sessionStorage.getItem('evfilter') || ''; sessionStorage.removeItem('evfilter'); user = sessionStorage.getItem('evuser') || ''; sessionStorage.removeItem('evuser');
+    // The live/test choice is remembered, but a user opened from another page may be a test user, so that view shows both.
+    test = sessionStorage.getItem('evtest') ?? (user ? '' : localStorage.getItem('evtest') || ''); sessionStorage.removeItem('evtest'); } catch {}
   const tbody = h('tbody'), more = h('button', {}, t('loadMore')), end = h('div', { class: 'mute end' }), type = h('input', { placeholder: t('filterPh'), value: kind }), status = h('span', { class: 'mute' });
   const load = async (reset, force) => {
     const before = !reset && rows.length ? `&before=${rows.at(-1).id}` : '';
     const my = ++seq;
-    const page = await api('GET', `/apps/${app.id}/events?limit=100&type=${encodeURIComponent(kind)}&user=${user}&platform=${encodeURIComponent(curQ(app).platform || '')}&mark=${encodeURIComponent(mark)}${before}`);
+    const page = await api('GET', `/apps/${app.id}/events?limit=100&type=${encodeURIComponent(kind)}&user=${user}&platform=${encodeURIComponent(curQ(app).platform || '')}&mark=${encodeURIComponent(mark)}&test=${test}${before}`);
     // On refresh, leave the DOM alone when nothing is new so expanded parameters stay open (new events always have a larger id).
     if (my !== seq) return; // a newer request (e.g. the next keystroke) owns the table
     if (reset && !force && rows.length && page[0]?.id === rows[0].id) return;
@@ -834,7 +836,7 @@ async function eventsView(app) {
   const testLink = h('span', { class: 'mute' });
   let testSeq = 0;
   // Redraws the whole page, so the totals next to the tabs change too; the filters stay.
-  const redraw = () => { try { sessionStorage.setItem('evuser', user); sessionStorage.setItem('evfilter', kind); } catch {} route(); };
+  const redraw = () => { try { sessionStorage.setItem('evuser', user); sessionStorage.setItem('evfilter', kind); sessionStorage.setItem('evtest', test); } catch {} route(); };
   const loadTest = async () => {
     const my = ++testSeq;
     testLink.replaceChildren();
@@ -856,11 +858,13 @@ async function eventsView(app) {
   await load(true, true);
   status.textContent = t('updatedAt', nowLabel());
   showUser(); loadTest();
+  const testSel = h('select', { onchange: e => { test = e.target.value; try { localStorage.setItem('evtest', test); } catch {} clearTimeout(timer); kind = type.value.trim(); load(true, true); } },
+    [['', t('withTest')], ['0', t('liveOnly')], ['1', t('testOnly')]].map(([v, l]) => h('option', { value: v, selected: v === test }, l)));
   // Filter by mark value, and a legend of the letters in use.
   const markSel = mvals.length ? h('select', { 'aria-label': app.mark_key, onchange: e => { mark = e.target.value; clearTimeout(timer); kind = type.value.trim(); load(true, true); } },
     h('option', { value: '' }, t('markAll', app.mark_key)), ...mvals.map(x => h('option', { value: x.v }, x.v))) : null;
   const legend = mvals.filter(x => markLetter(app, mmap, x.v)).map(x => h('span', {}, h('b', {}, markLetter(app, mmap, x.v)), x.v));
-  return appShell(app, 'events', h('div', { class: 'row' }, userChip, testLink, type, platformSelect(app, () => load(true, true)), markSel, h('span', { class: 'mute' }, t('filterHint')),
+  return appShell(app, 'events', h('div', { class: 'row' }, userChip, testLink, type, platformSelect(app, () => load(true, true)), markSel, testSel,
       legend.length ? h('span', { class: 'mute mlg' }, ...legend.flatMap((x, i) => i ? [' · ', x] : [x])) : null, h('span', { class: 'sp' }), ...controls),
     h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {}, h('thead', {}, h('tr', {}, ['colTime', 'colEvent', 'colEnv', 'colParams'].map(x => h('th', {}, t(x))))), tbody)), more, end);
 }
