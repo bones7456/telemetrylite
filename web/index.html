@@ -66,6 +66,8 @@ table.keys{table-layout:fixed}.sub{border-top:1px solid var(--line);margin-top:1
 .card.warn{border:2px solid var(--warn);background:var(--warnbg)}.warn-title{font-size:17px;font-weight:700;color:var(--warn);margin-bottom:10px}
 pre.keybox{font-size:15px;font-weight:700;border:1px dashed var(--warn);background:var(--card);padding:10px 12px;user-select:all;word-break:break-all;white-space:pre-wrap}
 @media(max-width:700px){.tiles,.two{grid-template-columns:1fr}.summary{gap:16px}header{padding:12px 16px}}
+dialog{max-width:480px;width:calc(100% - 32px);background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:20px;box-shadow:0 12px 40px rgba(0,0,0,.35)}dialog::backdrop{background:rgba(0,0,0,.4)}
+dialog p{margin:0 0 16px}dialog .opt{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:16px}dialog .opt>div{margin:4px 0 0 22px;font-size:13px}dialog .btns{display:flex;justify-content:flex-end;align-items:center;gap:8px}
 </style>
 </head>
 <body>
@@ -96,6 +98,12 @@ const I18N = {
     loadMore: 'Load more', filterPh: 'Filter by event name (fuzzy match)', filterHint: 'Includes test data',
     colTime: 'Time', colEvent: 'Event', colEnv: 'Environment', colParams: 'Parameters',
     sysParams: n => `System parameters (${n})`,
+    testMark: 'Mark as test user', testUnmark: 'Remove test mark', testByRule: 'Test data by device rule',
+    testAsk: u => `Mark user ${u} as a test user?`, testAskHint: n => `${n === 1 ? 'Its 1 live event becomes' : `Its ${n} live events become`} test data and no longer count in the statistics. New events from this user are marked automatically. You can undo this in Settings.`,
+    testSame: 'Also mark every identical device', testSameN: (u, e) => `${u} ${u === 1 ? 'user' : 'users'}, ${e} live ${e === 1 ? 'event' : 'events'} so far`, testNoScreen: m => `This device reported no screen resolution, so the rule matches every ${m} and may catch real users.`,
+    testOk: 'Mark as test', cancel: 'Cancel', testFailed: 'Could not save, please try again',
+    testRules: 'Test data', testRulesHint: 'Events from these users and devices count as test data, old and new. To add one, open Events, click a user\'s square, then "Mark as test user". Removing a rule turns its events back into live data; events the app itself sent as test data are not affected.',
+    colMatch: 'Applies to', colAdded: 'Added', testDevice: 'Device', testRemove: 'Remove', testRemoveConfirm: 'Remove this rule? Its events count as live data again.',
     markTitle: 'Mark parameter', markKeyPh: 'Parameter, e.g. tier', markCommonPh: 'Common value, e.g. free', markLettersPh: 'Letters (optional), e.g. purchased=P, grandfathered=G',
     markHint: 'On the events page the value of this custom parameter is written as a letter in the user\'s square (the common value gets none), with a filter by value. Letters default to the value\'s first letter. Leave the parameter empty to turn it off.',
     markClash: (l, vs) => `${vs.join(', ')} would share the letter ${l}`, markAll: k => `All ${k}`, markNone: 'not set', markBadKey: 'The parameter name cannot contain " or \\',
@@ -231,6 +239,12 @@ Steps:
     loadMore: '加载更多', filterPh: '按事件名过滤(模糊匹配)', filterHint: '含测试数据',
     colTime: '时间', colEvent: '事件', colEnv: '环境', colParams: '参数',
     sysParams: n => `系统参数 (${n})`,
+    testMark: '标为测试用户', testUnmark: '取消测试标记', testByRule: '已按设备规则标为测试',
+    testAsk: u => `把用户 ${u} 标为测试用户?`, testAskHint: n => `该用户的 ${n} 条正式事件会改为测试数据,不再计入统计;以后的事件也会自动标记。可以在「设置」里撤销。`,
+    testSame: '同时标记所有相同设备', testSameN: (u, e) => `目前共 ${u} 个用户、${e} 条正式事件`, testNoScreen: m => `这台设备没有上报屏幕分辨率,规则会匹配所有 ${m},可能误伤真实用户。`,
+    testOk: '标为测试', cancel: '取消', testFailed: '没有保存成功,请重试',
+    testRules: '测试数据', testRulesHint: '来自这些用户和设备的事件都算测试数据,包括以前的和以后的。要添加,请到「事件」页点用户色块,再点「标为测试用户」。移除后这些事件恢复为正式数据;App 自己上报为测试的事件不受影响。',
+    colMatch: '匹配', colAdded: '添加时间', testDevice: '设备', testRemove: '移除', testRemoveConfirm: '移除这条规则?相关事件会重新算作正式数据。',
     markTitle: '标记参数', markKeyPh: '参数名,如 tier', markCommonPh: '常见值,如 free', markLettersPh: '字母(可选),如 purchased=P, grandfathered=G',
     markHint: '事件页把这个自定义参数的值写成用户色块里的一个字母(常见值不写),并可按值筛选。字母默认取值的首字母。参数名留空即关闭。',
     markClash: (l, vs) => `${vs.join('、')} 都会是 ${l}`, markAll: k => `全部 ${k}`, markNone: '未设置', markBadKey: '参数名不能包含 " 或 \\',
@@ -811,25 +825,64 @@ async function eventsView(app) {
     const tip = app.mark_key ? `\n${app.mark_key}: ${v ?? t('markNone')}` : '';
     return h(props.onclick ? 'a' : 'i', { ...props, class: 'uc', title: (props.title || hash) + tip, style: `background:${userColor(hash)};color:${inkOn(hash)}` }, markLetter(app, mmap, v));
   }
-  await load(true, true);
-  status.textContent = t('updatedAt', nowLabel());
   const controls = refreshControls(() => load(true), status);
   type.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { kind = type.value.trim(); load(true, true); }, 100); });
   more.addEventListener('click', () => load(false));
   // The user filter combines with the event-name and platform filters; a pending keystroke search is folded into this load.
   const userChip = h('span', { class: 'mute uchip' });
+  // Marking the shown user as a test user, or undoing it; the link appears once the server has said what applies.
+  const testLink = h('span', { class: 'mute' });
+  let testSeq = 0;
+  // Redraws the whole page, so the totals next to the tabs change too; the filters stay.
+  const redraw = () => { try { sessionStorage.setItem('evuser', user); sessionStorage.setItem('evfilter', kind); } catch {} route(); };
+  const loadTest = async () => {
+    const my = ++testSeq;
+    testLink.replaceChildren();
+    if (!user) return;
+    let info;
+    try { info = await api('GET', `/apps/${app.id}/test-user/${user}`); } catch { return; }
+    if (my !== testSeq) return;
+    const own = info.rules.find(r => r.user_hash), byDevice = info.rules.some(r => r.device_model);
+    const act = byDevice ? h('a', { href: `#/app/${app.id}/settings` }, t('testByRule'))
+      : own ? h('a', { onclick: async () => { try { await api('DELETE', `/apps/${app.id}/test-rules/${own.id}`); } catch { alert(t('testFailed')); return; } redraw(); } }, t('testUnmark'))
+      : info.live_events ? h('a', { onclick: () => testDialog(app, info, redraw) }, t('testMark')) : null;
+    if (act) testLink.replaceChildren('· ', act);
+  };
   // The chip's square carries the user's latest mark value (the first loaded row is their latest event).
   const showUser = () => (userChip.style.display = user ? '' : 'none', userChip.replaceChildren(...(user ? [square(user, rows[0]?.user_hash?.startsWith(user) ? markOf(app, rows[0]) : undefined, {}), t('onlyUser', user.slice(0, 8)), ' ',
     h('a', { onclick: () => setUser('') }, '✕')] : [])));
-  function setUser(u) { user = u; clearTimeout(timer); kind = type.value.trim(); showUser(); load(true, true); }
-  showUser();
+  function setUser(u) { user = u; clearTimeout(timer); kind = type.value.trim(); showUser(); loadTest(); load(true, true); }
+  // After everything load() uses is defined: with a preset user it draws the chip too.
+  await load(true, true);
+  status.textContent = t('updatedAt', nowLabel());
+  showUser(); loadTest();
   // Filter by mark value, and a legend of the letters in use.
   const markSel = mvals.length ? h('select', { 'aria-label': app.mark_key, onchange: e => { mark = e.target.value; clearTimeout(timer); kind = type.value.trim(); load(true, true); } },
     h('option', { value: '' }, t('markAll', app.mark_key)), ...mvals.map(x => h('option', { value: x.v }, x.v))) : null;
   const legend = mvals.filter(x => markLetter(app, mmap, x.v)).map(x => h('span', {}, h('b', {}, markLetter(app, mmap, x.v)), x.v));
-  return appShell(app, 'events', h('div', { class: 'row' }, userChip, type, platformSelect(app, () => load(true, true)), markSel, h('span', { class: 'mute' }, t('filterHint')),
+  return appShell(app, 'events', h('div', { class: 'row' }, userChip, testLink, type, platformSelect(app, () => load(true, true)), markSel, h('span', { class: 'mute' }, t('filterHint')),
       legend.length ? h('span', { class: 'mute mlg' }, ...legend.flatMap((x, i) => i ? [' · ', x] : [x])) : null, h('span', { class: 'sp' }), ...controls),
     h('div', { class: 'card wide', style: 'overflow:auto' }, h('table', {}, h('thead', {}, h('tr', {}, ['colTime', 'colEvent', 'colEnv', 'colParams'].map(x => h('th', {}, t(x))))), tbody)), more, end);
+}
+
+const deviceText = (model, screen) => [model, screen && screen.replace(',', '×')].filter(Boolean).join(' · ');
+
+// Asks before a user (and, if ticked, every identical device) becomes test data. `info` is what /test-user returned.
+function testDialog(app, info, done) {
+  const d = info.device, same = h('input', { type: 'checkbox' }), err = h('span', { class: 'mute', style: 'color:var(--danger);margin-right:auto' });
+  const ok = h('button', { class: 'p', onclick: async () => {
+    ok.disabled = true; err.textContent = '';
+    try { await api('POST', `/apps/${app.id}/test-rules`, { user: info.user_hash, ...(same.checked ? { device_model: d.model, screen: d.screen } : {}) }); }
+    catch { err.textContent = t('testFailed'); ok.disabled = false; return; }
+    dlg.close(); done();
+  } }, t('testOk'));
+  const dlg = h('dialog', {}, h('h3', {}, t('testAsk', info.user_hash.slice(0, 8))), h('p', {}, t('testAskHint', info.live_events)),
+    d ? h('div', { class: 'opt' }, h('label', {}, same, t('testSame')), h('div', {}, deviceText(d.model, d.screen)), h('div', { class: 'mute' }, t('testSameN', d.users, d.events)),
+      d.screen ? null : h('div', { style: 'color:var(--danger)' }, '⚠ ' + t('testNoScreen', d.model))) : null,
+    h('div', { class: 'btns' }, err, h('button', { onclick: () => dlg.close() }, t('cancel')), ok));
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
 }
 
 // ---- tables and records (Airtable-compatible /v0) ----
@@ -1094,6 +1147,21 @@ async function settingsView(app) {
     readBody.replaceChildren(...all.filter(k => k.kind === 'read').map(k => keyRow(k, loadKeys)));
   };
   await loadKeys();
+  const testCard = h('div', { class: 'card' });
+  const loadTestRules = async () => {
+    const rules = await api('GET', `/apps/${app.id}/test-rules`);
+    fill(testCard, h('h3', {}, t('testRules')),
+      rules.length ? h('div', { style: 'overflow:auto;margin-bottom:12px' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, t('colMatch')), h('th', { class: 'num' }, t('colUsers')), h('th', { class: 'num' }, t('colEvents')), h('th', {}, t('colAdded')), h('th'))),
+        h('tbody', {}, ...rules.map(r => h('tr', {},
+          h('td', {}, r.user_hash
+            ? [h('a', { onclick: () => userEvents(app, r.user_hash) }, h('i', { class: 'uc', style: `background:${userColor(r.user_hash)}` }), t('colUser') + ' ' + r.user_hash.slice(0, 8)), r.user_device ? h('span', { class: 'mute' }, ' · ' + r.user_device) : null]
+            : [t('testDevice') + ' ', deviceText(r.device_model, r.screen)]),
+          h('td', { class: 'num' }, r.users), h('td', { class: 'num' }, r.events), h('td', { class: 'nw' }, when(r.created_at)),
+          h('td', { class: 'num' }, h('a', { onclick: async () => { if (confirm(t('testRemoveConfirm'))) { try { await api('DELETE', `/apps/${app.id}/test-rules/${r.id}`); } catch { alert(t('testFailed')); } await loadTestRules(); } } }, t('testRemove')))))))) : null,
+      h('div', { class: 'mute' }, t('testRulesHint')));
+  };
+  await loadTestRules();
   const origin = location.origin;
   const promptBox = h('textarea', { readonly: true, rows: 10, spellcheck: 'false' }), promptNote = h('div', { class: 'mute' }, t('agentNoKey')), copied = h('span', { class: 'mute' });
   promptBox.value = agentPrompt(app, null);
@@ -1150,6 +1218,7 @@ async function settingsView(app) {
       h('div', { class: 'row' }, mKey, mCommon, mLetters,
         saveButton(`${app.id}:mark`, () => api('PATCH', `/apps/${app.id}`, { mark_key: mKey.value, mark_common: mCommon.value, mark_letters: mLetters.value }))),
       mWarn, h('div', { class: 'mute' }, t('markHint'))),
+    testCard,
     h('div', { class: 'card' }, h('h3', {}, t('writeKeys')),
       h('div', { class: 'row' }, label, h('button', { class: 'p', onclick: mk }, t('issueKey')), labelErr), fresh,
       h('table', { class: 'keys' }, h('thead', {}, h('tr', {}, ['colLabel', 'colPrefix', 'colCreated', ''].map(x => h('th', {}, x && t(x))))), keysBody),

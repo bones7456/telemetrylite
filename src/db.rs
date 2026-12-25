@@ -36,10 +36,10 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
 
 /// Database schema version, stored in `PRAGMA user_version`.
 /// Version 1 is the schema of every release up to 0.1.8; version 2 adds `api_key.kind` ('write' or 'read'); version 3 adds
-/// tables and records (DESIGN.md §10); version 4 adds the app's mark parameter (`app.mark_*`, shown on the events page). To change the schema, bump this and append a
+/// tables and records (DESIGN.md §10); version 4 adds the app's mark parameter (`app.mark_*`, shown on the events page); version 5 adds the test-data rules (`testrules.rs`). To change the schema, bump this and append a
 /// step to `MIGRATIONS` (step N upgrades version N to N+1); existing databases are migrated on start.
-pub const SCHEMA_VERSION: i64 = 4;
-const MIGRATIONS: &[&str] = &["ALTER TABLE api_key ADD COLUMN kind TEXT NOT NULL DEFAULT 'write'", RECORDS_V3, MARK_V4];
+pub const SCHEMA_VERSION: i64 = 5;
+const MIGRATIONS: &[&str] = &["ALTER TABLE api_key ADD COLUMN kind TEXT NOT NULL DEFAULT 'write'", RECORDS_V3, MARK_V4, TEST_RULES_V5];
 
 /// The mark parameter: a custom parameter (e.g. `tier`) whose value is written as a letter in the user's square on the events
 /// page. `mark_common` is the value that gets no letter; `mark_letters` is "value=L, value=L" (other values use their first letter).
@@ -47,6 +47,16 @@ const MARK_V4: &str = "
 ALTER TABLE app ADD COLUMN mark_key TEXT;
 ALTER TABLE app ADD COLUMN mark_common TEXT;
 ALTER TABLE app ADD COLUMN mark_letters TEXT;
+";
+
+/// See `testrules.rs`. The partial index keeps counting and undoing a rule's events cheap.
+const TEST_RULES_V5: &str = "
+CREATE TABLE test_rule (
+  id INTEGER PRIMARY KEY, app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  user_hash TEXT, device_model TEXT, screen TEXT, created_at INTEGER NOT NULL
+);
+ALTER TABLE signal ADD COLUMN test_by_rule INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX signal_by_rule ON signal(app_id) WHERE test_by_rule = 1;
 ";
 
 const RECORDS_V3: &str = "
@@ -184,18 +194,21 @@ fn flush(conn: &mut Connection, batch: &mut Vec<Signal>) {
 }
 
 fn insert(conn: &mut Connection, batch: &[Signal]) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
+    // Immediate: the rules read here cannot change before these events are committed, so none slips past `testrules::resync`.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     {
+        let rules = crate::testrules::load(&tx)?;
         let mut st = tx.prepare_cached(
             "INSERT INTO signal(app_id,ts,received_at,type,user_hash,session_id,float_value,is_test,
-              app_version,build,os,os_version,device_model,locale,sdk,country,region,city,payload)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              app_version,build,os,os_version,device_model,locale,sdk,country,region,city,payload,test_by_rule)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )?;
         for s in batch {
+            let (is_test, by_rule) = crate::testrules::flags(&rules, s);
             st.execute(params![
                 s.app_id, s.ts, s.received_at, s.kind, s.user_hash, s.session_id, s.float_value,
-                s.is_test, s.app_version, s.build, s.os, s.os_version, s.device_model, s.locale,
-                s.sdk, s.country, s.region, s.city, s.payload
+                is_test, s.app_version, s.build, s.os, s.os_version, s.device_model, s.locale,
+                s.sdk, s.country, s.region, s.city, s.payload, by_rule
             ])?;
         }
     }
@@ -283,7 +296,7 @@ mod tests {
         c.execute_batch("PRAGMA user_version = 3").unwrap();
         c.execute("INSERT INTO app(id,name,created_at) VALUES('a','n',1)", []).unwrap();
         init(&c).unwrap();
-        assert_eq!(version(&c), 4);
+        assert_eq!(version(&c), SCHEMA_VERSION);
         let key: Option<String> = c.query_row("SELECT mark_key FROM app", [], |r| r.get(0)).unwrap();
         assert_eq!(key, None);
     }

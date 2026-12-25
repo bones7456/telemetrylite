@@ -5,6 +5,7 @@ mod records;
 mod geo;
 mod i18n;
 mod ingest;
+mod testrules;
 
 use axum::{Router, extract::DefaultBodyLimit, response::Html, routing::post};
 use rusqlite::Connection;

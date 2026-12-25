@@ -1,6 +1,6 @@
 //! 管理端 JSON API(/api/*):登录会话、App 与写入 key 管理、统计查询。
 
-use crate::{AppState, KeyInfo, db::now_ms, ingest::sha256_hex, records};
+use crate::{AppState, KeyInfo, db::now_ms, ingest::sha256_hex, records, testrules};
 use argon2::{Argon2, password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash}};
 use axum::{
     Json, Router,
@@ -99,6 +99,9 @@ pub fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/apps/{id}/versions", get(versions))
         .route("/api/apps/{id}/errors", get(errors))
         .route("/api/apps/{id}/events", get(events))
+        .route("/api/apps/{id}/test-rules", get(test_rules).post(test_rule_add))
+        .route("/api/apps/{id}/test-rules/{rid}", delete(test_rule_remove))
+        .route("/api/apps/{id}/test-user/{user}", get(test_user))
         .route("/api/apps/{id}/tables", get(tables_list))
         .route("/api/apps/{id}/import", post(records_import))
         .route("/api/apps/{id}/tables/{tid}", patch(table_update).delete(table_delete))
@@ -559,6 +562,90 @@ async fn events(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<St
          ORDER BY id DESC LIMIT ?4", &[&id, &kind, &before, &limit, &os, &user, &mark, &path])
     }).await?;
     Ok(Json(Value::Array(rows)))
+}
+
+// ---------- test-data rules (testrules.rs) ----------
+
+/// The rules, newest first, with the users and events each one covers (an event under two rules counts for both).
+async fn test_rules(State(st): S, Path(id): Path<String>) -> R {
+    let rows = with_db(&st, move |c| q(c, &format!(
+        "SELECT r.id, r.user_hash, r.device_model, r.screen, r.created_at, COUNT(s.id) events, COUNT(DISTINCT s.user_hash) users,
+           (SELECT device_model FROM signal WHERE app_id = r.app_id AND test_by_rule = 1 AND user_hash = r.user_hash ORDER BY id DESC LIMIT 1) user_device
+         FROM test_rule r LEFT JOIN signal s ON s.app_id = ?1 AND s.test_by_rule = 1 AND {}
+         WHERE r.app_id = ?1 GROUP BY r.id ORDER BY r.id DESC", testrules::MATCH_SQL), &[&id])).await?;
+    Ok(Json(Value::Array(rows)))
+}
+
+fn is_hash(u: &str, len: std::ops::RangeInclusive<usize>) -> bool {
+    len.contains(&u.len()) && u.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What marking a user (a hash or its first characters) as a test user would do, and the rules that already cover it.
+async fn test_user(State(st): S, Path((id, user)): Path<(String, String)>) -> R {
+    if !is_hash(&user, 1..=64) { return Err(E(StatusCode::BAD_REQUEST)); }
+    let out = with_db(&st, move |c| {
+        let user = user.to_ascii_lowercase();
+        let full: Option<String> = c.query_row("SELECT user_hash FROM signal WHERE app_id=?1 AND substr(user_hash, 1, length(?2)) = ?2 ORDER BY id DESC LIMIT 1",
+            [&id, &user], |r| r.get(0)).optional()?;
+        let Some(full) = full else { return Ok(None) };
+        let live: i64 = c.query_row("SELECT COUNT(*) FROM signal WHERE app_id=? AND user_hash=? AND is_test=0", [&id, &full], |r| r.get(0))?;
+        let device = c.query_row(&format!("SELECT device_model, CAST({} AS TEXT) FROM signal WHERE app_id=? AND user_hash=? AND device_model<>'' ORDER BY id DESC LIMIT 1", testrules::SCREEN_SQL),
+            [&id, &full], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).optional()?;
+        let device = match device {
+            None => Value::Null,
+            Some((model, screen)) => {
+                let (users, events): (i64, i64) = c.query_row(&format!("SELECT COUNT(DISTINCT user_hash), COUNT(*) FROM signal
+                    WHERE app_id=?1 AND is_test=0 AND device_model=?2 AND (?3 IS NULL OR {} = ?3)", testrules::SCREEN_SQL),
+                    rusqlite::params![id, model, screen], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                json!({ "model": model, "screen": screen, "users": users, "events": events })
+            }
+        };
+        let rules = q(c, &format!("SELECT DISTINCT r.id, r.user_hash, r.device_model FROM test_rule r JOIN signal s ON s.app_id = ?1 AND s.user_hash = ?2 AND {}",
+            testrules::MATCH_SQL), &[&id, &full])?;
+        Ok(Some(json!({ "user_hash": full, "live_events": live, "device": device, "rules": rules })))
+    }).await?;
+    out.map(Json).ok_or(E(StatusCode::NOT_FOUND))
+}
+
+#[derive(Deserialize)]
+struct TestRuleBody {
+    /// The full user hash.
+    user: String,
+    /// Set to mark every user on this device instead of only `user`.
+    device_model: Option<String>,
+    screen: Option<String>,
+}
+
+async fn test_rule_add(State(st): S, Path(id): Path<String>, Json(b): Json<TestRuleBody>) -> R {
+    let bad = |v: &Option<String>| v.as_ref().is_some_and(|v| v.is_empty() || v.len() > 1024);
+    if !is_hash(&b.user, 64..=64) || bad(&b.device_model) || bad(&b.screen) || (b.screen.is_some() && b.device_model.is_none()) {
+        return Err(E(StatusCode::BAD_REQUEST));
+    }
+    let changed = with_db(&st, move |c| {
+        if c.query_row("SELECT 1 FROM app WHERE id=?", [&id], |_| Ok(())).optional()?.is_none() { return Ok(None); }
+        let user = b.user.to_ascii_lowercase();
+        let mut n = 0;
+        if b.device_model.is_some() {
+            if !testrules::add(c, &id, None, b.device_model.as_deref(), b.screen.as_deref())? { return Ok(None); }
+            n = testrules::resync(c, &id)?;
+        }
+        // With a device rule the user needs its own only if some of its events come from elsewhere.
+        let rest: i64 = c.query_row("SELECT COUNT(*) FROM signal WHERE app_id=? AND user_hash=? AND is_test=0", [&id, &user], |r| r.get(0))?;
+        if b.device_model.is_none() || rest > 0 {
+            if !testrules::add(c, &id, Some(&user), None, None)? { return Ok(None); }
+            n += testrules::resync(c, &id)?;
+        }
+        Ok(Some(n))
+    }).await?;
+    changed.map(|n| Json(json!({ "changed": n }))).ok_or(E(StatusCode::BAD_REQUEST))
+}
+
+async fn test_rule_remove(State(st): S, Path((id, rid)): Path<(String, i64)>) -> R {
+    let n = with_db(&st, move |c| {
+        c.execute("DELETE FROM test_rule WHERE id=? AND app_id=?", rusqlite::params![rid, id])?;
+        testrules::resync(c, &id)
+    }).await?;
+    Ok(Json(json!({ "changed": n })))
 }
 
 // ---------- tables and records (DESIGN.md §10) ----------

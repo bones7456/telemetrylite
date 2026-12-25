@@ -235,6 +235,41 @@ def run():
           and len(mev("purchased")) == 6 and req("GET", f"/api/apps/{ma}/mark-values")[1] == [])
     req("DELETE", f"/api/apps/{ma}")
 
+    print("== test-data rules")
+    ta = req("POST", "/api/apps", {"name": "TestRules"})[1]["id"]; tk = req("POST", f"/api/apps/{ta}/keys", {"label": "t"})[1]["key"]
+    def tsig(user, model, screen=None, test="false"):
+        pl = {"TelemetryDeck.Device.operatingSystem": "Android", "TelemetryDeck.Device.modelName": model}
+        if screen: pl["TelemetryDeck.Device.Screens.Primary.resolution"] = screen
+        return {"receivedAt": now, "clientUser": user, "sessionID": "s-" + user, "type": "E.x", "payload": pl, "isTestMode": test}
+    def tsend(*sigs):
+        s = req("POST", f"/k/{tk}/v2/", list(sigs))[0]; time.sleep(1.0); return s
+    tflags = lambda: {(e["user_hash"], e["id"]): e["is_test"] for e in req("GET", f"/api/apps/{ta}/events?limit=100")[1]}
+    tlive = lambda: sum(1 for v in tflags().values() if v == 0)
+    check("signals for the rule test are accepted", tsend(tsig("bot1", "Fake", "288,480"), tsig("bot2", "Fake", "288,480"), tsig("bot2", "Fake", "288,480", "true"),
+          tsig("real", "Fake", "1440,3168"), tsig("rev", "Pixel 6")) == 200 and tlive() == 4)
+    evs = req("GET", f"/api/apps/{ta}/events?limit=100")[1]
+    hash_of = lambda model, screen=None: next(e["user_hash"] for e in evs if e["device_model"] == model and (not screen or screen in e["payload"]))
+    bot, rev = hash_of("Fake", "288,480"), hash_of("Pixel 6")
+    s, j, _, _ = req("GET", f"/api/apps/{ta}/test-user/{bot[:8]}")
+    check("test-user previews the user and its device", s == 200 and j["user_hash"] == bot and j["live_events"] == 1 and j["rules"] == []
+          and j["device"] == {"model": "Fake", "screen": "288,480", "users": 2, "events": 2}, str(j))
+    check("a device without a screen resolution says so", req("GET", f"/api/apps/{ta}/test-user/{rev}")[1]["device"] == {"model": "Pixel 6", "screen": None, "users": 1, "events": 1})
+    check("unknown and malformed users are refused", req("GET", f"/api/apps/{ta}/test-user/{'0' * 64}")[0] == 404 and req("GET", f"/api/apps/{ta}/test-user/xyz")[0] == 400
+          and req("POST", f"/api/apps/{ta}/test-rules", {"user": bot[:8]})[0] == 400)
+    s, j, _, _ = req("POST", f"/api/apps/{ta}/test-rules", {"user": rev}); check("marking a user turns its events into test data", s == 200 and j["changed"] == 1 and tlive() == 3)
+    s, j, _, _ = req("POST", f"/api/apps/{ta}/test-rules", {"user": bot, "device_model": "Fake", "screen": "288,480"})
+    check("marking identical devices covers all of them, not the real phone", s == 200 and j["changed"] == 2 and tlive() == 1, str(j))
+    tsend(tsig("bot3", "Fake", "288,480"), tsig("rev", "Pixel 6"), tsig("other", "Pixel 6"))
+    check("new events follow the rules", tlive() == 2, str(tflags()))
+    rl = req("GET", f"/api/apps/{ta}/test-rules")[1]
+    check("the rules are listed with users and events", [(r["device_model"], r["users"], r["events"]) for r in rl] == [("Fake", 3, 3), (None, 1, 2)] and rl[1]["user_device"] == "Pixel 6", str(rl))
+    check("statistics leave them out", req("GET", f"/api/apps/{ta}/stats?days=7")[0] == 200 and sum(x["events"] for x in req("GET", f"/api/apps/{ta}/event-types?days=7")[1]) == 2)
+    check("another app cannot remove a rule", req("DELETE", f"/api/apps/{app}/test-rules/{rl[0]['id']}")[0] == 200 and len(req("GET", f"/api/apps/{ta}/test-rules")[1]) == 2)
+    for r in rl: req("DELETE", f"/api/apps/{ta}/test-rules/{r['id']}")
+    check("removing the rules restores the live events only", sorted(tflags().values()) == [0] * 7 + [1] and req("GET", f"/api/apps/{ta}/test-rules")[1] == [], str(tflags()))
+    check("the rule API needs a session", (lambda c: (cookie.update(v=None), req("GET", f"/api/apps/{ta}/test-rules")[0], cookie.update(v=c))[1])(cookie["v"]) == 401)
+    req("DELETE", f"/api/apps/{ta}")
+
     print("== read API (read keys, /r/v1)")
     def rd(path, k, method="GET", extra=None):   # no session cookie: only the read key authenticates
         c = http.client.HTTPConnection(u.hostname, u.port, timeout=20)
