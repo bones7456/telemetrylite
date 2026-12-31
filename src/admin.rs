@@ -173,8 +173,10 @@ async fn apps_list(State(st): S) -> R {
 
 async fn app_get(State(st): S, Path(id): Path<String>) -> R {
     let rows = with_db(&st, move |c| q(c, "SELECT id, name, created_at, retention_days, record_limit, record_bytes_limit, auto_create_tables,
-        mark_key, mark_common, mark_letters FROM app WHERE id=?", &[&id])).await?;
-    rows.into_iter().next().map(Json).ok_or(E(StatusCode::NOT_FOUND))
+        mark_key, mark_common, mark_letters, watched_events FROM app WHERE id=?", &[&id])).await?;
+    let mut app = rows.into_iter().next().ok_or(E(StatusCode::NOT_FOUND))?;
+    app["watched_events"] = app["watched_events"].as_str().and_then(|v| serde_json::from_str(v).ok()).unwrap_or(json!([]));
+    Ok(Json(app))
 }
 
 #[derive(Deserialize)]
@@ -189,6 +191,25 @@ struct AppBody {
     mark_key: Option<String>,
     mark_common: Option<String>,
     mark_letters: Option<String>,
+    /// Watched events (see `db::WATCHED_V6`): the whole list, replacing the stored one.
+    watched_events: Option<Vec<String>>,
+}
+
+/// Watched event types: trimmed, without empties and repeats, in the given order. At most 20, each at most 200 characters.
+fn watched_setting(v: Vec<String>) -> Result<String, E> {
+    let mut out: Vec<String> = vec![];
+    for t in v.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+        if t.chars().count() > 200 { return Err(E(StatusCode::BAD_REQUEST)); }
+        if !out.contains(&t) { out.push(t); }
+    }
+    if out.len() > 20 { return Err(E(StatusCode::BAD_REQUEST)); }
+    Ok(json!(out).to_string())
+}
+
+/// The app's watched event types.
+fn watched(c: &Connection, app_id: &str) -> rusqlite::Result<Vec<String>> {
+    let v: Option<String> = c.query_row("SELECT watched_events FROM app WHERE id=?", [app_id], |r| r.get(0)).optional()?;
+    Ok(v.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default())
 }
 
 /// A mark setting: trimmed, empty = NULL. The key goes into a JSON path, so it may not contain `"` or `\`.
@@ -217,7 +238,11 @@ async fn app_update(State(st): S, Path(id): Path<String>, Json(b): Json<AppBody>
     let marks = [("mark_key", b.mark_key.map(|v| mark_setting(v, 100, true)).transpose()?),
                  ("mark_common", b.mark_common.map(|v| mark_setting(v, 200, false)).transpose()?),
                  ("mark_letters", b.mark_letters.map(|v| mark_setting(v, 1000, false)).transpose()?)];
+    let watched = b.watched_events.map(watched_setting).transpose()?;
     with_db(&st, move |c| {
+        if let Some(w) = watched {
+            c.execute("UPDATE app SET watched_events=? WHERE id=?", [&w, &id])?;
+        }
         for (col, v) in marks {
             if let Some(v) = v {
                 c.execute(&format!("UPDATE app SET {col}=? WHERE id=?"), rusqlite::params![v, id])?;
@@ -365,6 +390,22 @@ impl Breakdown {
     }
 }
 
+/// The 20 most frequent event types plus every watched type that is not among them (with zero counts when it has no
+/// events), by events; watched rows carry `"watched": true`.
+fn top_events(types: &HashMap<String, Tally>, watched: &[String]) -> Vec<Value> {
+    let none = Tally::default();
+    let mut top = Breakdown::top(types, false, 20);
+    for w in watched {
+        if !top.iter().any(|(k, _)| k == w) { top.push((w.as_str(), types.get(w).unwrap_or(&none))); }
+    }
+    top.sort_by(|a, b| (b.1.events, b.1.users()).cmp(&(a.1.events, a.1.users())).then(a.0.cmp(b.0)));
+    top.into_iter().map(|(k, t)| {
+        let mut r = json!({ "type": k, "events": t.events, "users": t.users() });
+        if watched.iter().any(|w| w == k) { r["watched"] = json!(true); }
+        r
+    }).collect()
+}
+
 /// Builds every breakdown in one pass over the events that match `filter`, with `bucket` as the time bucket of an
 /// event. One `COUNT(DISTINCT …)` query per breakdown would read (and sort) all of them ten times.
 pub(crate) fn breakdown(c: &Connection, bucket: &str, filter: &str, args: &[&dyn ToSql]) -> rusqlite::Result<Breakdown> {
@@ -412,8 +453,7 @@ async fn stats(State(st): S, Path(id): Path<String>, Query(p): Query<HashMap<Str
         let mut series: Vec<(&String, &Tally)> = b.series.iter().collect();
         series.sort_by_key(|s| s.0);
         let series: Vec<Value> = series.into_iter().map(|(t, s)| json!({ "t": t, "events": s.events, "users": s.users() })).collect();
-        let top: Vec<Value> = Breakdown::top(&b.types, false, 20).into_iter()
-            .map(|(k, t)| json!({ "type": k, "events": t.events, "users": t.users() })).collect();
+        let top = top_events(&b.types, &watched(c, &id)?);
         let mut dims = Map::new();
         for ((name, _), m) in DIMS.iter().zip(&b.dims) {
             let rows = Breakdown::top(m, true, 8).into_iter().map(|(k, t)| json!({ "v": k, "users": t.users(), "events": t.events })).collect();

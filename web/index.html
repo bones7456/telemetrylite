@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TelemetryLite</title>
 <style>
-:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--fg:#1c2330;--mute:#6b7585;--line:#e3e7ee;--accent:#2f6fed;--bar:#cfe0ff;--danger:#d23b3b;--ok:#1a7f37;--warn:#b45309;--warnbg:rgba(245,158,11,.13);--hover:rgba(0,0,0,.10)}
-@media(prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1a2029;--fg:#e6e9ef;--mute:#8f9aac;--line:#2a3340;--accent:#6b9bff;--bar:#27406e;--danger:#ff7676;--ok:#3fb950;--warn:#fbbf24;--warnbg:rgba(251,191,36,.12);--hover:rgba(255,255,255,.18)}}
+:root{color-scheme:light dark;--hl:#fff3bf;--hlfg:#c2410c;--bg:#f6f7f9;--card:#fff;--fg:#1c2330;--mute:#6b7585;--line:#e3e7ee;--accent:#2f6fed;--bar:#cfe0ff;--danger:#d23b3b;--ok:#1a7f37;--warn:#b45309;--warnbg:rgba(245,158,11,.13);--hover:rgba(0,0,0,.10)}
+@media(prefers-color-scheme:dark){:root{--hl:rgba(250,204,21,.16);--hlfg:#fb923c;--bg:#12161d;--card:#1a2029;--fg:#e6e9ef;--mute:#8f9aac;--line:#2a3340;--accent:#6b9bff;--bar:#27406e;--danger:#ff7676;--ok:#3fb950;--warn:#fbbf24;--warnbg:rgba(251,191,36,.12);--hover:rgba(255,255,255,.18)}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 a{color:var(--accent);text-decoration:none;cursor:pointer}
@@ -35,6 +35,7 @@ h2{margin:0 0 16px;font-size:20px}h3{margin:0 0 12px;font-size:15px;font-weight:
 .bar i{position:absolute;left:0;top:0;bottom:0;background:var(--bar);z-index:0}
 .bar span{position:relative;z-index:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bar span+span{color:var(--mute);flex:none}
+.bar.w>span:first-of-type,td.w,td.w a{font-weight:700;color:var(--hlfg)}tr.w>td{background:var(--hl)}tr.w>td.ty{font-weight:700}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
 input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:0 10px;height:32px}
 input[type=checkbox]{height:auto;padding:0;margin:0}
@@ -104,6 +105,8 @@ const I18N = {
     testOk: 'Mark as test', cancel: 'Cancel', testFailed: 'Could not save, please try again',
     testRules: 'Test data', testRulesHint: 'Events from these users and devices count as test data, old and new. To add one, open Events, click a user\'s square, then "Mark as test user". Removing a rule turns its events back into live data; events the app itself sent as test data are not affected.',
     colMatch: 'Applies to', colAdded: 'Added', testDevice: 'Device', testRemove: 'Remove', testRemoveConfirm: 'Remove this rule? Its events count as live data again.',
+    watchTitle: 'Watched events', watchPh: 'One event per line, e.g. App.purchase.success',
+    watchHint: 'Up to 20 event names, matched exactly. Top events on the overview always list them, in bold orange (even with no events); the event types page shows them in bold orange and the events page highlights their rows.',
     markTitle: 'Mark parameter', markKeyPh: 'Parameter, e.g. tier', markCommonPh: 'Common value, e.g. free', markLettersPh: 'Letters (optional), e.g. purchased=P, grandfathered=G',
     markHint: 'On the events page the value of this custom parameter is written as a letter in the user\'s square (the common value gets none), with a filter by value. Letters default to the value\'s first letter. Leave the parameter empty to turn it off.',
     markClash: (l, vs) => `${vs.join(', ')} would share the letter ${l}`, markAll: k => `All ${k}`, markNone: 'not set', markBadKey: 'The parameter name cannot contain " or \\',
@@ -245,6 +248,8 @@ Steps:
     testOk: '标为测试', cancel: '取消', testFailed: '没有保存成功,请重试',
     testRules: '测试数据', testRulesHint: '来自这些用户和设备的事件都算测试数据,包括以前的和以后的。要添加,请到「事件」页点用户色块,再点「标为测试用户」。移除后这些事件恢复为正式数据;App 自己上报为测试的事件不受影响。',
     colMatch: '匹配', colAdded: '添加时间', testDevice: '设备', testRemove: '移除', testRemoveConfirm: '移除这条规则?相关事件会重新算作正式数据。',
+    watchTitle: '特别关注的事件', watchPh: '每行一个事件名,如 App.purchase.success',
+    watchHint: '最多 20 个,按事件名完全匹配。概览的「热门事件」始终列出它们并用橙色粗体显示(没有数据也显示),「事件类型」页同样用橙色粗体,「事件」页把它们的行高亮。',
     markTitle: '标记参数', markKeyPh: '参数名,如 tier', markCommonPh: '常见值,如 free', markLettersPh: '字母(可选),如 purchased=P, grandfathered=G',
     markHint: '事件页把这个自定义参数的值写成用户色块里的一个字母(常见值不写),并可按值筛选。字母默认取值的首字母。参数名留空即关闭。',
     markClash: (l, vs) => `${vs.join('、')} 都会是 ${l}`, markAll: k => `全部 ${k}`, markNone: '未设置', markBadKey: '参数名不能包含 " 或 \\',
@@ -526,7 +531,7 @@ function stacked(buckets, defs, percent) {
 
 const bars = (rows, key, sub, label) => {
   const max = Math.max(1, ...rows.map(r => r[key]));
-  return rows.length ? rows.map(r => h('div', { class: 'bar' },
+  return rows.length ? rows.map(r => h('div', { class: r.watched ? 'bar w' : 'bar' },
     h('i', { style: `width:${r[key] / max * 100}%` }), h('span', {}, r.v === '' ? t('unknown') : label ? label(r.v ?? r.type) : r.v ?? r.type),
     h('span', {}, fmt(r[key]), sub ? sub(r) : ''))) : h('div', { class: 'mute' }, t('noData'));
 };
@@ -691,11 +696,11 @@ async function usersView(app) {
 
 async function typesView(app) {
   return liveView(app, 'types', async q => {
-    const rows = await api('GET', `/apps/${app.id}/event-types?${qs(q)}`);
+    const rows = await api('GET', `/apps/${app.id}/event-types?${qs(q)}`), watched = new Set(app.watched_events || []);
     return [h('div', { class: 'card', style: 'overflow:auto' }, rows.length ? h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, t('colType')), ['colUsers', 'colEvents'].map(x => h('th', { class: 'num' }, t(x))), h('th', {}, t('colLast')))),
       h('tbody', {}, rows.map(r => h('tr', {},
-        h('td', {}, h('a', { onclick: () => { try { sessionStorage.setItem('evfilter', r.type); } catch {} location.hash = `#/app/${app.id}/events`; } }, r.type)),
+        h('td', watched.has(r.type) ? { class: 'w' } : {}, h('a', { onclick: () => { try { sessionStorage.setItem('evfilter', r.type); } catch {} location.hash = `#/app/${app.id}/events`; } }, r.type)),
         h('td', { class: 'num' }, r.users), h('td', { class: 'num' }, r.events), h('td', { class: 'mute' }, when(r.last_ts)))))) : h('div', { class: 'mute' }, t('noData')))];
   });
 }
@@ -797,6 +802,7 @@ function userTime(r) {
 
 async function eventsView(app) {
   let kind = '', user = '', mark = '', test = '', rows = [], seq = 0, timer;
+  const watched = new Set(app.watched_events || []);
   const mmap = markMap(app), mvals = app.mark_key ? await api('GET', `/apps/${app.id}/mark-values`) : [];
   try { kind = sessionStorage.getItem('evfilter') || ''; sessionStorage.removeItem('evfilter'); user = sessionStorage.getItem('evuser') || ''; sessionStorage.removeItem('evuser');
     // The live/test choice is remembered, but a user opened from another page may be a test user, so that view shows both.
@@ -811,8 +817,8 @@ async function eventsView(app) {
     if (reset && !force && rows.length && page[0]?.id === rows[0].id) return;
     if (reset) { rows = []; tbody.replaceChildren(); }
     rows.push(...page);
-    for (const r of page) tbody.append(h('tr', {},
-      h('td', { class: 'nw' }, r.user_hash ? square(r.user_hash, markOf(app, r), { title: `${r.user_hash}\n${t(user ? 'ucAll' : 'ucOnly')}`, onclick: () => setUser(user ? '' : r.user_hash) }) : h('i', { class: 'uc' }), when(r.ts), r.is_test ? ' 🧪' : '', userTime(r)), h('td', { class: 'nw' }, r.type),
+    for (const r of page) tbody.append(h('tr', watched.has(r.type) ? { class: 'w' } : {},
+      h('td', { class: 'nw' }, r.user_hash ? square(r.user_hash, markOf(app, r), { title: `${r.user_hash}\n${t(user ? 'ucAll' : 'ucOnly')}`, onclick: () => setUser(user ? '' : r.user_hash) }) : h('i', { class: 'uc' }), when(r.ts), r.is_test ? ' 🧪' : '', userTime(r)), h('td', { class: 'nw ty' }, r.type),
       // Device on one line, place on the next; neither wraps, so a long parameter can't squeeze this column into a narrow strip.
       h('td', { class: 'mute nw' }, h('div', {}, [r.app_version, osLabel(r), r.device_model].filter(Boolean).join(' · ')),
         r.country ? h('div', {}, [countryName(r.country), cityName(r.city)].filter(Boolean).join(' / ')) : null),
@@ -1129,6 +1135,7 @@ async function settingsView(app) {
   const autoCreate = h('input', { type: 'checkbox', checked: app.auto_create_tables ? true : false });
   const mKey = h('input', { placeholder: t('markKeyPh'), value: app.mark_key || '', maxlength: 100, style: 'width:150px' }), mCommon = h('input', { placeholder: t('markCommonPh'), value: app.mark_common || '', maxlength: 200, style: 'width:170px' });
   const mLetters = h('input', { placeholder: t('markLettersPh'), value: app.mark_letters || '', maxlength: 1000, style: 'flex:1;min-width:260px' }), mWarn = h('div', { class: 'mute', style: 'color:var(--danger)' });
+  const wBox = h('textarea', { rows: 3, spellcheck: 'false', placeholder: t('watchPh'), style: 'flex:1;min-width:260px' }, (app.watched_events || []).join('\n'));
   const mSeen = app.mark_key ? (await api('GET', `/apps/${app.id}/mark-values`)).map(x => x.v) : [];
   // Warn as you type when two values would share a letter (values seen in the last 90 days plus those given letters here).
   const checkMarks = () => {
@@ -1222,6 +1229,10 @@ async function settingsView(app) {
       h('div', { class: 'row' }, mKey, mCommon, mLetters,
         saveButton(`${app.id}:mark`, () => api('PATCH', `/apps/${app.id}`, { mark_key: mKey.value, mark_common: mCommon.value, mark_letters: mLetters.value }))),
       mWarn, h('div', { class: 'mute' }, t('markHint'))),
+    h('div', { class: 'card' }, h('h3', {}, t('watchTitle')),
+      h('div', { class: 'row', style: 'align-items:flex-start' }, wBox,
+        saveButton(`${app.id}:watch`, () => api('PATCH', `/apps/${app.id}`, { watched_events: wBox.value.split('\n') }))),
+      h('div', { class: 'mute' }, t('watchHint'))),
     testCard,
     h('div', { class: 'card' }, h('h3', {}, t('writeKeys')),
       h('div', { class: 'row' }, label, h('button', { class: 'p', onclick: mk }, t('issueKey')), labelErr), fresh,

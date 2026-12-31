@@ -36,10 +36,10 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
 
 /// Database schema version, stored in `PRAGMA user_version`.
 /// Version 1 is the schema of every release up to 0.1.8; version 2 adds `api_key.kind` ('write' or 'read'); version 3 adds
-/// tables and records (DESIGN.md §10); version 4 adds the app's mark parameter (`app.mark_*`, shown on the events page); version 5 adds the test-data rules (`testrules.rs`). To change the schema, bump this and append a
+/// tables and records (DESIGN.md §10); version 4 adds the app's mark parameter (`app.mark_*`, shown on the events page); version 5 adds the test-data rules (`testrules.rs`); version 6 adds the app's watched events (`app.watched_events`). To change the schema, bump this and append a
 /// step to `MIGRATIONS` (step N upgrades version N to N+1); existing databases are migrated on start.
-pub const SCHEMA_VERSION: i64 = 5;
-const MIGRATIONS: &[&str] = &["ALTER TABLE api_key ADD COLUMN kind TEXT NOT NULL DEFAULT 'write'", RECORDS_V3, MARK_V4, TEST_RULES_V5];
+pub const SCHEMA_VERSION: i64 = 6;
+const MIGRATIONS: &[&str] = &["ALTER TABLE api_key ADD COLUMN kind TEXT NOT NULL DEFAULT 'write'", RECORDS_V3, MARK_V4, TEST_RULES_V5, WATCHED_V6];
 
 /// The mark parameter: a custom parameter (e.g. `tier`) whose value is written as a letter in the user's square on the events
 /// page. `mark_common` is the value that gets no letter; `mark_letters` is "value=L, value=L" (other values use their first letter).
@@ -48,6 +48,10 @@ ALTER TABLE app ADD COLUMN mark_key TEXT;
 ALTER TABLE app ADD COLUMN mark_common TEXT;
 ALTER TABLE app ADD COLUMN mark_letters TEXT;
 ";
+
+/// Watched events: event types (a JSON array of strings) that the overview's top events always list and the events page
+/// highlights.
+const WATCHED_V6: &str = "ALTER TABLE app ADD COLUMN watched_events TEXT NOT NULL DEFAULT '[]'";
 
 /// See `testrules.rs`. The partial index keeps counting and undoing a rule's events cheap.
 const TEST_RULES_V5: &str = "
@@ -299,6 +303,19 @@ mod tests {
         assert_eq!(version(&c), SCHEMA_VERSION);
         let key: Option<String> = c.query_row("SELECT mark_key FROM app", [], |r| r.get(0)).unwrap();
         assert_eq!(key, None);
+    }
+
+    #[test]
+    fn version_5_database_gets_no_watched_events() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        for step in &MIGRATIONS[..4] { c.execute_batch(step).unwrap(); }
+        c.execute_batch("PRAGMA user_version = 5").unwrap();
+        c.execute("INSERT INTO app(id,name,created_at) VALUES('a','n',1)", []).unwrap();
+        init(&c).unwrap();
+        assert_eq!(version(&c), SCHEMA_VERSION);
+        let w: String = c.query_row("SELECT watched_events FROM app", [], |r| r.get(0)).unwrap();
+        assert_eq!(w, "[]");
     }
 
     #[test]

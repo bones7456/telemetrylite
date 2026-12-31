@@ -20,7 +20,7 @@
 
 - 写入:`/k/<key>/v2/`(TelemetryDeck)、`/v1/logs`(OTLP,protobuf/JSON,支持 gzip)
 - 不存 IP;可选 GeoIP(配置免费 token 时用 IP2Location LITE,否则用 DB-IP City Lite)解析国家/地区/城市
-- 管理界面:概览(活跃用户与事件、按周留存队列、App 版本随时间变化、热门事件、版本/系统/机型/语言/国家/城市分布)、新用户与回访用户、事件类型、错误、事件浏览器、API key 管理;测试事件被隐藏时有提示;支持手动刷新(默认)和可选的自动刷新,刷新只重新请求数据
+- 管理界面:概览(活跃用户与事件、按周留存队列、App 版本随时间变化、热门事件、版本/系统/机型/语言/国家/城市分布)、新用户与回访用户、事件类型、错误、事件浏览器、在各页醒目显示的特别关注事件、API key 管理;测试事件被隐藏时有提示;支持手动刷新(默认)和可选的自动刷新,刷新只重新请求数据
 - **给 agent 用的读取 API**:每个 App 的只读 key 加自描述的 JSON API(`/r/v1`),带示例查询、带 `hint` 的结构化错误,以及紧凑的 `md` / `csv` 输出 → [docs/READ_API.zh-CN.md](docs/READ_API.zh-CN.md)
 - **一个应用,多个平台**:iOS 和 Android(以及 macOS、watchOS 等)可以共用一个应用和 key;平台筛选(取自 SDK 上报的操作系统参数)让每个页面都能只看某一个平台
 - **反馈、评分和问卷**:用同一个写入 key,通过兼容 Airtable 的 API(`/v0`:新建、列出、更新、upsert)写入表和记录;「表格」页提供按字段汇总、筛选、字段类型和 CSV 导出;记录可关联到同一用户的事件;附带从 Airtable 导入已有数据的脚本 → [docs/RECORDS.zh-CN.md](docs/RECORDS.zh-CN.md)

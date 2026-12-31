@@ -163,6 +163,12 @@ def run():
     check("errors are grouped by id and category", s == 200 and len(er["top"]) == 1 and er["top"][0]["err_id"] == "NetworkTimeout" and er["top"][0]["events"] == 3 and er["top"][0]["users"] == 3, str(er)[:200])
     st_t = req("GET", f"/api/apps/{app}/stats?days=7&test=1&tz=0")[1]; check("test view contains only test events", st_t["totals"]["events"] == 2 and st_t["other_events"] > 0)
     check("event-name filter", all(e["type"] == "Purchase.completed" for e in req("GET", f"/api/apps/{app}/events?type=Purchase.completed")[1]))
+    check("save watched events (trimmed, without blanks or repeats)", req("PATCH", f"/api/apps/{app}", {"watched_events": [" Purchase.completed ", "", "Never.sent", "Purchase.completed"]})[0] == 200
+          and req("GET", f"/api/apps/{app}")[1]["watched_events"] == ["Purchase.completed", "Never.sent"])
+    check("more than 20 watched events are refused", req("PATCH", f"/api/apps/{app}", {"watched_events": [f"E{i}" for i in range(21)]})[0] == 400)
+    top = {r["type"]: r for r in req("GET", f"/api/apps/{app}/stats?days=7&tz=0")[1]["top"]}
+    check("top events always list watched events, with zero when there are none", top.get("Never.sent", {}).get("events") == 0 and top["Never.sent"].get("watched")
+          and top.get("Purchase.completed", {}).get("watched") and not any(r.get("watched") for k, r in top.items() if k not in ("Never.sent", "Purchase.completed")), str(top))
 
     print("== security and privacy")
     check("hostile version string is stored as data", td([{"clientUser": "x", "type": "Xss.test", "payload": {"TelemetryDeck.AppInfo.version": "<img src=x onerror=1>"}}]) == 200)

@@ -56,6 +56,8 @@ The admin UI has the same data at a glance: **Overview** (users, events, retenti
 
 To tell kinds of users apart on the **Events** page (free vs paid, say), set a **mark parameter** in Settings: the name of a custom parameter your app sends with every event (e.g. `tier`), its common value (e.g. `free`), and optionally letters such as `purchased=P, grandfathered=G`. Each event then shows its value as a letter in the user's coloured square (none for the common value or when the event lacks the parameter), with a legend and a filter by value.
 
+To keep an eye on a few events that matter most (a purchase, say), list them under **Watched events** in Settings, one per line (exact event names, up to 20). **Top events** on the overview always shows them in bold orange, even when they fall outside the top 20 or have no events yet; **Event types** shows them in bold orange too; on the **Events** page their rows are highlighted.
+
 ## Tips
 
 - **Keys are shown once.** If one is lost, issue a new one and revoke the old one. A write key ends up inside your app, so treat it as public: it can only send data. Keep read keys private.
