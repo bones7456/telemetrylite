@@ -92,7 +92,7 @@ OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <key>
 | `TL_LISTEN` | `127.0.0.1:8888` | 监听地址;改端口需同步改 nginx 的 `proxy_pass` |
 | `TL_DB_PATH` | `/var/lib/telemetrylite/telemetrylite.db` | SQLite 文件 |
 | `TL_ADMIN_PASSWORD` | 首次随机生成 | 设置后每次启动都以它为准;**忘记密码就用它重置** |
-| `TL_GEOIP_AUTO_UPDATE` | `true`(脚本写入) | 自动下载并每月更新 GeoIP 库:配置了 token 时用 IP2Location LITE DB11(约 92 MB,需能访问 `www.ip2location.com`),否则用 DB-IP City Lite(约 127 MB,需能访问 `download.db-ip.com`)。想关闭设为 `false` |
+| `TL_GEOIP_AUTO_UPDATE` | `true`(脚本写入) | 自动下载并保持 GeoIP 库最新:配置了 token 时用 IP2Location LITE DB11(约 92 MB,需能访问 `www.ip2location.com`;每月 1 号和 15 号发布后很快更新),否则用 DB-IP City Lite(约 127 MB,需能访问 `download.db-ip.com`;每月更新)。想关闭设为 `false` |
 | `TL_IP2LOCATION_TOKEN` | 空 | IP2Location 下载 token(在 ip2location.com 免费注册);中国城市准得多。安装脚本加 `--ip2location-token`,会存到 `/etc/telemetrylite/ip2location.env`(仅 root 可读) |
 | `TL_GEOIP_DB` | 空 | 指定自备 mmdb;都不配则国家/城市为空 |
 | `TL_TRUSTED_PROXY` | 空 | 除回环外额外信任的反代 IP(逗号分隔);nginx 与服务同机无需设置 |

@@ -101,7 +101,7 @@ To deploy from source to your own server: `./scripts/deploy.sh you@server [domai
 | `TL_DB_PATH` | `./telemetrylite.db` | SQLite file |
 | `TL_ADMIN_PASSWORD` | random on first start | If set, it is applied on every start |
 | `TL_GEOIP_DB` | empty | Path to an mmdb file; GeoIP is disabled when unset |
-| `TL_GEOIP_AUTO_UPDATE` | `false` | `true` downloads the GeoIP database and refreshes it monthly: IP2Location LITE DB11 when `TL_IP2LOCATION_TOKEN` is set (stored as `./ip2location-lite-db11.mmdb`), otherwise DB-IP City Lite (`./dbip-city-lite.mmdb`) |
+| `TL_GEOIP_AUTO_UPDATE` | `false` | `true` downloads the GeoIP database and keeps it current: IP2Location LITE DB11 when `TL_IP2LOCATION_TOKEN` is set (stored as `./ip2location-lite-db11.mmdb`, refreshed after each release on the 1st and 15th), otherwise DB-IP City Lite (`./dbip-city-lite.mmdb`, refreshed monthly) |
 | `TL_IP2LOCATION_TOKEN` | empty | Download token from a free [ip2location.com](https://www.ip2location.com) account. IP2Location is far more accurate for cities in China (DB-IP puts many carrier ranges at Jinrongjie, Beijing) |
 | `TL_TRUSTED_PROXY` | empty | Extra trusted reverse-proxy IPs (comma-separated); loopback is always trusted, used to read `X-Forwarded-For` |
 

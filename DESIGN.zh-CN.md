@@ -116,10 +116,10 @@ CREATE INDEX signal_app_type ON signal(app_id, type, ts);
 
 ### 4.4 GeoIP(国家 / 地区 / 城市)
 
-- **数据库:配置了 `TL_IP2LOCATION_TOKEN` 时用 IP2Location LITE DB11(mmdb),否则用 DB-IP "IP to City Lite"(mmdb)。** 两者都每月更新,由 `maxminddb` 通过内存映射直接读取(空载 RSS 约 10 MB);IP2Location 的 mmdb 沿用 GeoLite2-City 的结构,两者走同一套查询代码。DB-IP 无需账号(CC BY 4.0),但中国数据差:约 8% 的中国 IPv4(运营商按总部登记的整段地址)被定到北京"Jinrongjie"(金融街),大量广东地址被定到广州。在 687 个真实中国客户端 IP 上,它的城市与 IP2Location 一致的只有 28%,国内库(纯真、GeoCN、ip2region)为 50–59%。IP2Location LITE 需免费注册取得 token,许可为 CC BY-SA 4.0。没有选 MaxMind GeoLite2:它需要账号和 license key,EULA 还有更新义务,且一半以上中国 IP 没有城市。
+- **数据库:配置了 `TL_IP2LOCATION_TOKEN` 时用 IP2Location LITE DB11(mmdb),否则用 DB-IP "IP to City Lite"(mmdb)。** IP2Location 每月 1 号和 15 号发布,DB-IP 每月发布;两者都由 `maxminddb` 通过内存映射直接读取(空载 RSS 约 10 MB);IP2Location 的 mmdb 沿用 GeoLite2-City 的结构,两者走同一套查询代码。DB-IP 无需账号(CC BY 4.0),但中国数据差:约 8% 的中国 IPv4(运营商按总部登记的整段地址)被定到北京"Jinrongjie"(金融街),大量广东地址被定到广州。在 687 个真实中国客户端 IP 上,它的城市与 IP2Location 一致的只有 28%,国内库(纯真、GeoCN、ip2region)为 50–59%。IP2Location LITE 需免费注册取得 token,许可为 CC BY-SA 4.0。没有选 MaxMind GeoLite2:它需要账号和 license key,EULA 还有更新义务,且一半以上中国 IP 没有城市。
 - 体积:解压后约 92 MB(IP2Location)或 127 MB(DB-IP)。想省空间可把 `TL_GEOIP_DB` 指向 Country Lite;代码读取 country/region/city 中存在的字段。
 - 默认:不配置 `TL_GEOIP_DB` 也不开自动更新时,不做解析,三列为 NULL。
-- 自动更新(`TL_GEOIP_AUTO_UPDATE=true`):IP2Location 用 token 下载 zip(`file=DB11LITEMMDB`)后解出 mmdb;token 无效或下载次数用完时对方返回文字而不是 zip,内容会写进 warn(日志里不出现 token)。启动时没有库就下载,之后每天检查,超过 30 天就更新。先下载到临时文件,确认能打开后原子重命名并热加载。失败只记 warn,不影响收数。
+- 自动更新(`TL_GEOIP_AUTO_UPDATE=true`):IP2Location 用 token 下载 zip(`file=DB11LITEMMDB`)后解出 mmdb;token 无效或下载次数用完时对方返回文字而不是 zip,内容会写进 warn(日志里不出现 token)。启动时没有库就下载;之后有新库该出了就下载,否则一直睡到下一期能出来的时候(下一个 1 号或 15 号的 UTC+8 0 点,或 DB-IP 文件满 30 天时),并在日志里写明下次检查的时间:IP2Location 每月 1 号和 15 号发布,库的构建日期早于最近一个发布日就更新(日期按 IP2Location 所在的 UTC+8 算:2026 年 12 月 15 日那一期构建于当地当天 04:21,按 UTC 还是 14 号;前一天构建的也算这一期);DB-IP 每月发布,文件超过 30 天就更新。两次下载至少隔 6 小时,同一期最多试 4 次(库文件不存在时不限),发布晚了也不会用光 IP2Location 的下载次数。先下载到临时文件,确认能打开后原子重命名并热加载。失败只记 warn,不影响收数。
 - 客户端 IP:取 TCP 对端地址;仅当对端是回环地址或在 `TL_TRUSTED_PROXY` 中时,才信任 `X-Forwarded-For` / `X-Real-IP`。私网和回环地址跳过。客户端自报的位置属性不采信。DB-IP 的城市名常带区县后缀(`San Francisco (South Beach)`),入库时去掉;城市分布在统计时对旧数据也去掉后缀,保证同一座城市只算一项。
 - 署名:README 标注 IP2Location LITE 与 DB-IP.com;管理界面页脚显示当前所用的数据源(有 token 时为 IP2Location LITE,否则为 DB-IP)和库的构建日期,没加载库时不显示。
 

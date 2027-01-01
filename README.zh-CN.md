@@ -102,7 +102,7 @@ git tag v0.1.7 && git push origin main v0.1.7
 | `TL_DB_PATH` | `./telemetrylite.db` | SQLite 文件 |
 | `TL_ADMIN_PASSWORD` | 首次随机生成 | 设置后每次启动都以它为准 |
 | `TL_GEOIP_DB` | 空 | mmdb 路径;不配置则不解析地理位置 |
-| `TL_GEOIP_AUTO_UPDATE` | `false` | `true` 时自动下载并每月更新 GeoIP 库:配置了 `TL_IP2LOCATION_TOKEN` 时用 IP2Location LITE DB11(默认存 `./ip2location-lite-db11.mmdb`),否则用 DB-IP City Lite(`./dbip-city-lite.mmdb`) |
+| `TL_GEOIP_AUTO_UPDATE` | `false` | `true` 时自动下载并保持 GeoIP 库最新:配置了 `TL_IP2LOCATION_TOKEN` 时用 IP2Location LITE DB11(默认存 `./ip2location-lite-db11.mmdb`,每月 1 号和 15 号发布后更新),否则用 DB-IP City Lite(`./dbip-city-lite.mmdb`,每月更新) |
 | `TL_IP2LOCATION_TOKEN` | 空 | 在 [ip2location.com](https://www.ip2location.com) 免费注册取得的下载 token。IP2Location 对中国城市准得多(DB-IP 会把大量运营商地址定到北京金融街 Jinrongjie) |
 | `TL_TRUSTED_PROXY` | 空 | 额外受信反代 IP(逗号分隔);回环地址始终受信,用于读取 `X-Forwarded-For` |
 
